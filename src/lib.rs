@@ -1,11 +1,11 @@
 mod cube_coord;
-mod hex_map;
+mod hex_grid;
 mod layout;
 pub mod pathfinding;
 
 pub use cube_coord::{CubeCoord, Orientation, DIAGONAL_DIRECTIONS, DIRECTIONS};
-pub use hex_map::{
-    CoordsInRangeIter, HexMap, HexMapBuildError, HexMapConfig, RingIter, ShapeMask,
+pub use hex_grid::{
+    CoordsInRangeIter, HexGrid, HexGridBuildError, HexGridConfig, RingIter, ShapeMask,
     SpiralIter, WrappingMode, coords_in_range, coords_in_range_iter, ring, ring_iter,
     spiral, spiral_iter,
 };
@@ -22,8 +22,8 @@ mod tests {
 
     #[test]
     fn pathfinding_astar_with_wrapping_map() {
-        let _wrapped_map = HexMap::from_config(
-            HexMapConfig::Rectangular {
+        let _wrapped_map = HexGrid::from_config(
+            HexGridConfig::Rectangular {
                 width: 10,
                 height: 10,
                 wrapping: Some(WrappingMode::Cylindrical),
@@ -36,8 +36,8 @@ mod tests {
         let goal = CubeCoord::from_axial(3, 5);
         
         let path_result = astar(
-            &HexMap::from_config(
-                HexMapConfig::Rectangular {
+            &HexGrid::from_config(
+                HexGridConfig::Rectangular {
                     width: 10,
                     height: 10,
                     wrapping: None,
@@ -59,8 +59,8 @@ mod tests {
 
     #[test]
     fn pathfinding_dijkstra_distance_zero_at_start() {
-        let map = HexMap::from_config(
-            HexMapConfig::Hexagon {
+        let map = HexGrid::from_config(
+            HexGridConfig::Hexagon {
                 radius: 5,
                 orientation: Orientation::FlatTop,
             },
@@ -74,8 +74,8 @@ mod tests {
 
     #[test]
     fn pathfinding_distance_map_respects_limits() {
-        let map = HexMap::from_config(
-            HexMapConfig::Hexagon {
+        let map = HexGrid::from_config(
+            HexGridConfig::Hexagon {
                 radius: 5,
                 orientation: Orientation::FlatTop,
             },

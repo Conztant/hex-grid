@@ -385,12 +385,12 @@ impl ShapeMask {
         origin_r: i32,
         rows: &[&str],
         active_char: char,
-    ) -> Result<Self, HexMapBuildError> {
+    ) -> Result<Self, HexGridBuildError> {
         let height = rows.len() as i32;
         let width = rows.first().map(|r| r.chars().count() as i32).unwrap_or(0);
 
         if width <= 0 || height <= 0 {
-            return Err(HexMapBuildError::InvalidShapeMaskDimensions { width, height });
+            return Err(HexGridBuildError::InvalidShapeMaskDimensions { width, height });
         }
 
         let expected = (width * height) as usize;
@@ -400,7 +400,7 @@ impl ShapeMask {
         for row in rows {
             let row_width = row.chars().count() as i32;
             if row_width != width {
-                return Err(HexMapBuildError::InvalidShapeMaskData {
+                return Err(HexGridBuildError::InvalidShapeMaskData {
                     expected,
                     actual: active_count + row.chars().count(),
                 });
@@ -427,7 +427,7 @@ impl ShapeMask {
 
 /// Errors returned when map construction input is invalid.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HexMapBuildError {
+pub enum HexGridBuildError {
     InvalidDimensions { width: i32, height: i32 },
     InvalidRadius { radius: i32 },
     InvalidSideLength { side_length: i32 },
@@ -435,9 +435,9 @@ pub enum HexMapBuildError {
     InvalidShapeMaskData { expected: usize, actual: usize },
 }
 
-/// Full map configuration used to construct a `HexMap`.
+/// Full map configuration used to construct a `HexGrid`.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum HexMapConfig {
+pub enum HexGridConfig {
     /// Axial rectangle with q in [0, width) and r in [0, height).
     Rectangular {
         width: i32,
@@ -470,7 +470,7 @@ enum ShapeKind {
 /// - fixed rectangular bounds in axial space
 /// - contiguous payload storage
 /// - occupancy mask for active cells inside the current shape
-pub struct HexMap<T> {
+pub struct HexGrid<T> {
     origin_q: i32,
     origin_r: i32,
     width: i32,
@@ -482,7 +482,7 @@ pub struct HexMap<T> {
     data: Vec<T>,
 }
 
-impl<T> HexMap<T> {
+impl<T> HexGrid<T> {
     fn empty(orientation: Orientation) -> Self {
         Self {
             origin_q: 0,
@@ -498,20 +498,20 @@ impl<T> HexMap<T> {
     }
 
     /// Creates a map from a complete configuration.
-    pub fn from_config<F>(config: HexMapConfig, init_fn: F) -> Self
+    pub fn from_config<F>(config: HexGridConfig, init_fn: F) -> Self
     where
         F: FnMut(CubeCoord) -> T,
     {
-        Self::try_from_config(config, init_fn).expect("invalid HexMap configuration")
+        Self::try_from_config(config, init_fn).expect("invalid HexGrid configuration")
     }
 
     /// Creates a map from a complete configuration, returning validation errors.
-    pub fn try_from_config<F>(config: HexMapConfig, mut init_fn: F) -> Result<Self, HexMapBuildError>
+    pub fn try_from_config<F>(config: HexGridConfig, mut init_fn: F) -> Result<Self, HexGridBuildError>
     where
         F: FnMut(CubeCoord) -> T,
     {
         match config {
-            HexMapConfig::Rectangular {
+            HexGridConfig::Rectangular {
                 width,
                 height,
                 wrapping,
@@ -525,11 +525,11 @@ impl<T> HexMap<T> {
                 orientation,
                 &mut init_fn,
             ),
-            HexMapConfig::Hexagon {
+            HexGridConfig::Hexagon {
                 radius,
                 orientation,
             } => Self::build_hexagon(radius, orientation, &mut init_fn),
-            HexMapConfig::CustomMask {
+            HexGridConfig::CustomMask {
                 mask,
                 wrapping,
                 orientation,
@@ -545,12 +545,12 @@ impl<T> HexMap<T> {
         wrapping: Option<WrappingMode>,
         orientation: Orientation,
         init_fn: &mut F,
-    ) -> Result<Self, HexMapBuildError>
+    ) -> Result<Self, HexGridBuildError>
     where
         F: FnMut(CubeCoord) -> T,
     {
         if width <= 0 || height <= 0 {
-            return Err(HexMapBuildError::InvalidDimensions { width, height });
+            return Err(HexGridBuildError::InvalidDimensions { width, height });
         }
 
         let capacity = (width * height) as usize;
@@ -580,12 +580,12 @@ impl<T> HexMap<T> {
         radius: i32,
         orientation: Orientation,
         mut init_fn: F,
-    ) -> Result<Self, HexMapBuildError>
+    ) -> Result<Self, HexGridBuildError>
     where
         F: FnMut(CubeCoord) -> T,
     {
         if radius < 0 {
-            return Err(HexMapBuildError::InvalidRadius { radius });
+            return Err(HexGridBuildError::InvalidRadius { radius });
         }
 
         let width = 2 * radius + 1;
@@ -630,12 +630,12 @@ impl<T> HexMap<T> {
         wrapping: Option<WrappingMode>,
         orientation: Orientation,
         mut init_fn: F,
-    ) -> Result<Self, HexMapBuildError>
+    ) -> Result<Self, HexGridBuildError>
     where
         F: FnMut(CubeCoord) -> T,
     {
         if mask.width <= 0 || mask.height <= 0 {
-            return Err(HexMapBuildError::InvalidShapeMaskDimensions {
+            return Err(HexGridBuildError::InvalidShapeMaskDimensions {
                 width: mask.width,
                 height: mask.height,
             });
@@ -643,7 +643,7 @@ impl<T> HexMap<T> {
 
         let expected = (mask.width * mask.height) as usize;
         if mask.active_bits_len != expected {
-            return Err(HexMapBuildError::InvalidShapeMaskData {
+            return Err(HexGridBuildError::InvalidShapeMaskData {
                 expected,
                 actual: mask.active_bits_len,
             });
@@ -651,7 +651,7 @@ impl<T> HexMap<T> {
 
         let expected_words = expected.div_ceil(64);
         if mask.active_words.len() != expected_words {
-            return Err(HexMapBuildError::InvalidShapeMaskData {
+            return Err(HexGridBuildError::InvalidShapeMaskData {
                 expected: expected_words,
                 actual: mask.active_words.len(),
             });
@@ -1043,7 +1043,7 @@ impl<T> HexMap<T> {
     }
 }
 
-impl<T> Default for HexMap<T> {
+impl<T> Default for HexGrid<T> {
     fn default() -> Self {
         Self::empty(Orientation::FlatTop)
     }
@@ -1054,13 +1054,13 @@ mod tests {
     use std::fmt::Debug;
 
     use super::{
-        HexMap, HexMapBuildError, HexMapConfig, ShapeMask, WrappingMode, coords_in_range,
+        HexGrid, HexGridBuildError, HexGridConfig, ShapeMask, WrappingMode, coords_in_range,
         coords_in_range_iter, ring, ring_iter, spiral, spiral_iter,
     };
     use crate::{CubeCoord, Orientation};
 
-    fn rectangular_config(width: i32, height: i32) -> HexMapConfig {
-        HexMapConfig::Rectangular {
+    fn rectangular_config(width: i32, height: i32) -> HexGridConfig {
+        HexGridConfig::Rectangular {
             width,
             height,
             wrapping: None,
@@ -1068,20 +1068,20 @@ mod tests {
         }
     }
 
-    fn hexagon_config(radius: i32) -> HexMapConfig {
-        HexMapConfig::Hexagon {
+    fn hexagon_config(radius: i32) -> HexGridConfig {
+        HexGridConfig::Hexagon {
             radius,
             orientation: Orientation::FlatTop,
         }
     }
 
-    fn assert_map_contains_all<T>(map: &HexMap<T>, coords: &[(i32, i32)]) {
+    fn assert_map_contains_all<T>(map: &HexGrid<T>, coords: &[(i32, i32)]) {
         for &(q, r) in coords {
             assert!(map.contains(CubeCoord::from_axial(q, r)));
         }
     }
 
-    fn assert_map_contains_none<T>(map: &HexMap<T>, coords: &[(i32, i32)]) {
+    fn assert_map_contains_none<T>(map: &HexGrid<T>, coords: &[(i32, i32)]) {
         for &(q, r) in coords {
             assert!(!map.contains(CubeCoord::from_axial(q, r)));
         }
@@ -1099,7 +1099,7 @@ mod tests {
         }
     }
 
-    fn assert_tile_values<T>(map: &HexMap<T>, expected: &[(i32, i32, T)])
+    fn assert_tile_values<T>(map: &HexGrid<T>, expected: &[(i32, i32, T)])
     where
         T: PartialEq + Debug,
     {
@@ -1110,13 +1110,13 @@ mod tests {
 
     #[test]
     fn rectangular_grid_creates_correct_tile_count() {
-        let map = HexMap::from_config(rectangular_config(10, 8), |_| ());
+        let map = HexGrid::from_config(rectangular_config(10, 8), |_| ());
         assert_eq!(map.len(), 80);
     }
 
     #[test]
     fn rectangular_grid_coordinates_are_correct() {
-        let map = HexMap::from_config(rectangular_config(3, 2), |coord| coord);
+        let map = HexGrid::from_config(rectangular_config(3, 2), |coord| coord);
 
         assert_map_contains_all(&map, &[(0, 0), (2, 0), (0, 1), (2, 1)]);
         assert_map_contains_none(&map, &[(3, 0), (0, 2)]);
@@ -1124,14 +1124,14 @@ mod tests {
 
     #[test]
     fn rectangular_grid_with_value_payload() {
-        let map = HexMap::from_config(rectangular_config(2, 2), |coord| coord.q + coord.r);
+        let map = HexGrid::from_config(rectangular_config(2, 2), |coord| coord.q + coord.r);
 
         assert_tile_values(&map, &[(0, 0, 0), (1, 0, 1), (0, 1, 1), (1, 1, 2)]);
     }
 
     #[test]
     fn insert_and_get_tiles() {
-        let mut map = HexMap::from_config(rectangular_config(8, 8), |_| "initial");
+        let mut map = HexGrid::from_config(rectangular_config(8, 8), |_| "initial");
         let coord = CubeCoord::from_axial(5, 3);
 
         map.insert(coord, "terrain");
@@ -1140,19 +1140,19 @@ mod tests {
 
     #[test]
     fn empty_rectangular_grid() {
-        let result: Result<HexMap<u32>, HexMapBuildError> =
-            HexMap::try_from_config(rectangular_config(0, 10), |_| 0);
+        let result: Result<HexGrid<u32>, HexGridBuildError> =
+            HexGrid::try_from_config(rectangular_config(0, 10), |_| 0);
         assert!(result.is_err());
 
-        let result: Result<HexMap<u32>, HexMapBuildError> =
-            HexMap::try_from_config(rectangular_config(10, 0), |_| 0);
+        let result: Result<HexGrid<u32>, HexGridBuildError> =
+            HexGrid::try_from_config(rectangular_config(10, 0), |_| 0);
         assert!(result.is_err());
     }
 
     #[test]
     fn deterministic_generation() {
-        let map1 = HexMap::from_config(rectangular_config(5, 5), |coord| coord.q * 10 + coord.r);
-        let map2 = HexMap::from_config(rectangular_config(5, 5), |coord| coord.q * 10 + coord.r);
+        let map1 = HexGrid::from_config(rectangular_config(5, 5), |coord| coord.q * 10 + coord.r);
+        let map2 = HexGrid::from_config(rectangular_config(5, 5), |coord| coord.q * 10 + coord.r);
 
         for q in 0..5 {
             for r in 0..5 {
@@ -1167,7 +1167,7 @@ mod tests {
         // Test count for various radii
         let test_cases = vec![(0, 1), (1, 7), (2, 19), (3, 37)];
         for (radius, expected_count) in test_cases {
-            let map = HexMap::from_config(hexagon_config(radius), |_| ());
+            let map = HexGrid::from_config(hexagon_config(radius), |_| ());
             assert_eq!(map.len(), expected_count);
         }
     }
@@ -1175,17 +1175,17 @@ mod tests {
     #[test]
     fn hexagon_radius_properties() {
         // Test coordinates and payload for radius 1 and 2
-        let map2 = HexMap::from_config(hexagon_config(2), |coord| coord);
+        let map2 = HexGrid::from_config(hexagon_config(2), |coord| coord);
         assert_map_contains_all(&map2, &[(0, 0), (2, 0), (-2, 0), (0, 2), (0, -2)]);
         assert_map_contains_none(&map2, &[(3, 0), (2, 1)]);
 
-        let map1: HexMap<i32> = HexMap::from_config(hexagon_config(1), |coord| coord.q + coord.r);
+        let map1: HexGrid<i32> = HexGrid::from_config(hexagon_config(1), |coord| coord.q + coord.r);
         assert_eq!(map1.get(CubeCoord::from_axial(0, 0)), Some(&0));
         assert_eq!(map1.get(CubeCoord::from_axial(1, 0)), Some(&1));
         assert_eq!(map1.get(CubeCoord::from_axial(0, 1)), Some(&1));
 
         // Test corners for radius 3
-        let map3 = HexMap::from_config(hexagon_config(3), |_| ());
+        let map3 = HexGrid::from_config(hexagon_config(3), |_| ());
         let corners = vec![
             (3, 0), (-3, 0), (0, 3), (0, -3), (3, -3), (-3, 3),
         ];
@@ -1288,7 +1288,7 @@ mod tests {
 
     #[test]
     fn reachable_no_obstacles() {
-        let map = HexMap::from_config(hexagon_config(3), |_| ());
+        let map = HexGrid::from_config(hexagon_config(3), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable(origin, 2, |_| false);
         let expected = coords_in_range(origin, 2);
@@ -1298,7 +1298,7 @@ mod tests {
 
     #[test]
     fn reachable_zero_movement_is_just_start() {
-        let map = HexMap::from_config(hexagon_config(3), |_| ());
+        let map = HexGrid::from_config(hexagon_config(3), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable(origin, 0, |_| false);
         assert_eq!(reachable.len(), 1);
@@ -1307,7 +1307,7 @@ mod tests {
 
     #[test]
     fn reachable_blocked_neighbor_not_included() {
-        let map = HexMap::from_config(hexagon_config(3), |_| ());
+        let map = HexGrid::from_config(hexagon_config(3), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let wall = CubeCoord::direction(0);
         let reachable = map.reachable(origin, 1, |c| c == wall);
@@ -1317,7 +1317,7 @@ mod tests {
 
     #[test]
     fn reachable_respects_map_boundary() {
-        let map = HexMap::from_config(hexagon_config(1), |_| ());
+        let map = HexGrid::from_config(hexagon_config(1), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable(origin, 5, |_| false);
         assert_eq!(reachable.len(), 7);
@@ -1325,7 +1325,7 @@ mod tests {
 
     #[test]
     fn reachable_with_cost_uniform_matches_step_reachable() {
-        let map = HexMap::from_config(hexagon_config(3), |_| ());
+        let map = HexGrid::from_config(hexagon_config(3), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
 
         let mut by_steps = map.reachable(origin, 2, |_| false);
@@ -1338,7 +1338,7 @@ mod tests {
 
     #[test]
     fn reachable_with_cost_respects_impassable_and_budget() {
-        let map = HexMap::from_config(hexagon_config(2), |_| ());
+        let map = HexGrid::from_config(hexagon_config(2), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let expensive = CubeCoord::direction(0);
         let blocked = CubeCoord::direction(1);
@@ -1359,15 +1359,15 @@ mod tests {
 
     #[test]
     fn reachable_with_cost_negative_budget_is_empty() {
-        let map = HexMap::from_config(hexagon_config(2), |_| ());
+        let map = HexGrid::from_config(hexagon_config(2), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable_with_cost(origin, -1.0, |_| 1.0);
         assert!(reachable.is_empty());
     }
 
     #[test]
-    fn hexmap_iter_mut_modifies_all_tiles() {
-        let mut map = HexMap::from_config(rectangular_config(3, 3), |_| 0);
+    fn hexgrid_iter_mut_modifies_all_tiles() {
+        let mut map = HexGrid::from_config(rectangular_config(3, 3), |_| 0);
 
         for (_, tile) in map.iter_mut() {
             *tile = 42;
@@ -1379,8 +1379,8 @@ mod tests {
     }
 
     #[test]
-    fn hexmap_values_mut_works() {
-        let mut map = HexMap::from_config(rectangular_config(2, 2), |_| 1);
+    fn hexgrid_values_mut_works() {
+        let mut map = HexGrid::from_config(rectangular_config(2, 2), |_| 1);
 
         for val in map.values_mut() {
             *val += 10;
@@ -1392,15 +1392,15 @@ mod tests {
     }
 
     #[test]
-    fn hexmap_into_iter_consumes() {
-        let map = HexMap::from_config(rectangular_config(2, 2), |coord| coord.q + coord.r);
+    fn hexgrid_into_iter_consumes() {
+        let map = HexGrid::from_config(rectangular_config(2, 2), |coord| coord.q + coord.r);
         let results: Vec<_> = map.into_iter().collect();
         assert_eq!(results.len(), 4);
     }
 
     #[test]
-    fn hexmap_apply() {
-        let mut map = HexMap::from_config(rectangular_config(2, 2), |_| 5);
+    fn hexgrid_apply() {
+        let mut map = HexGrid::from_config(rectangular_config(2, 2), |_| 5);
         map.apply(|tile| *tile *= 2);
 
         for (_, tile) in map.iter() {
@@ -1409,8 +1409,8 @@ mod tests {
     }
 
     #[test]
-    fn hexmap_filter_map() {
-        let map = HexMap::from_config(rectangular_config(3, 3), |coord| coord.q + coord.r);
+    fn hexgrid_filter_map() {
+        let map = HexGrid::from_config(rectangular_config(3, 3), |coord| coord.q + coord.r);
         let filtered = map.filter_map(|_, &val| if val > 2 { Some(val * 10) } else { None });
 
         assert!(!filtered.is_empty());
@@ -1449,8 +1449,8 @@ mod tests {
         ];
 
         for case in cases {
-            let map = HexMap::from_config(
-                HexMapConfig::Rectangular {
+            let map = HexGrid::from_config(
+                HexGridConfig::Rectangular {
                     width: case.width,
                     height: case.height,
                     wrapping: Some(WrappingMode::Cylindrical),
@@ -1469,20 +1469,20 @@ mod tests {
 
     #[test]
     fn map_reports_orientation_from_config() {
-        let config = HexMapConfig::Rectangular {
+        let config = HexGridConfig::Rectangular {
             width: 2,
             height: 2,
             wrapping: None,
             orientation: Orientation::PointyTop,
         };
-        let map = HexMap::from_config(config, |_| ());
+        let map = HexGrid::from_config(config, |_| ());
         assert_eq!(map.orientation(), Orientation::PointyTop);
     }
 
     #[test]
     fn toroidal_wraps_both_axes() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
+        let map = HexGrid::from_config(
+            HexGridConfig::Rectangular {
                 width: 3,
                 height: 3,
                 wrapping: Some(WrappingMode::Toroidal),
@@ -1499,16 +1499,16 @@ mod tests {
 
     #[test]
     fn try_from_config_rejects_negative_radius() {
-        let map: Result<HexMap<()>, HexMapBuildError> =
-            HexMap::try_from_config(hexagon_config(-1), |_| ());
+        let map: Result<HexGrid<()>, HexGridBuildError> =
+            HexGrid::try_from_config(hexagon_config(-1), |_| ());
         assert!(map.is_err());
     }
 
     #[test]
     fn custom_mask_from_ascii_builds_map() {
         let mask = ShapeMask::from_ascii(0, 0, &["##.", ".##"], '#').unwrap();
-        let map = HexMap::from_config(
-            HexMapConfig::CustomMask {
+        let map = HexGrid::from_config(
+            HexGridConfig::CustomMask {
                 mask,
                 wrapping: None,
                 orientation: Orientation::FlatTop,
@@ -1557,8 +1557,8 @@ mod tests {
         ];
 
         for case in cases {
-            let map = HexMap::from_config(
-                HexMapConfig::Rectangular {
+            let map = HexGrid::from_config(
+                HexGridConfig::Rectangular {
                     width: case.width,
                     height: case.height,
                     wrapping: Some(WrappingMode::Cylindrical),
@@ -1583,8 +1583,8 @@ mod tests {
     #[test]
     fn toroidal_wrapping_parity_both_axes() {
         // Toroidal wraps both q and r.
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
+        let map = HexGrid::from_config(
+            HexGridConfig::Rectangular {
                 width: 4,
                 height: 3,
                 wrapping: Some(WrappingMode::Toroidal),
@@ -1625,8 +1625,8 @@ mod tests {
     #[test]
     fn no_wrapping_rejects_out_of_bounds() {
         // Without wrapping, OOB coordinates should not be accessible.
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
+        let map = HexGrid::from_config(
+            HexGridConfig::Rectangular {
                 width: 3,
                 height: 3,
                 wrapping: None,
@@ -1657,8 +1657,8 @@ mod tests {
         // All cells in a rectangular bounds should be active.
         for width in 1..=5 {
             for height in 1..=5 {
-                let map = HexMap::from_config(
-                    HexMapConfig::Rectangular {
+                let map = HexGrid::from_config(
+                    HexGridConfig::Rectangular {
                         width,
                         height,
                         wrapping: None,
@@ -1680,7 +1680,7 @@ mod tests {
     fn hexagon_shape_occupancy_matches_distance() {
         // All hexagon tiles should satisfy distance <= radius.
         for radius in 0..=3 {
-            let map = HexMap::from_config(hexagon_config(radius), |_| ());
+            let map = HexGrid::from_config(hexagon_config(radius), |_| ());
             let center = CubeCoord::new(0, 0, 0);
 
             for coord in coords_in_range(center, radius) {
@@ -1709,8 +1709,8 @@ mod tests {
         // Only cells marked true in the mask should be active.
         let rows = &["#.#", ".##", "#.#"];
         let mask = ShapeMask::from_ascii(0, 0, rows, '#').unwrap();
-        let map = HexMap::from_config(
-            HexMapConfig::CustomMask {
+        let map = HexGrid::from_config(
+            HexGridConfig::CustomMask {
                 mask,
                 wrapping: None,
                 orientation: Orientation::FlatTop,
@@ -1748,8 +1748,8 @@ mod tests {
     fn all_shapes_iter_matches_contains() {
         // For every shape type, the iterator should yield exactly the coordinates that contains() returns true for.
         
-        fn check_shape_consistency(config: HexMapConfig) {
-            let map = HexMap::from_config(config, |coord| coord.q * 10 + coord.r);
+        fn check_shape_consistency(config: HexGridConfig) {
+            let map = HexGrid::from_config(config, |coord| coord.q * 10 + coord.r);
 
             // Collect coords from iterator
             let mut iter_coords: Vec<CubeCoord> = map.iter().map(|(coord, _)| coord).collect();
@@ -1779,20 +1779,20 @@ mod tests {
             assert_eq!(iter_coords, contains_coords, "iter and contains coords mismatch");
         }
 
-        check_shape_consistency(HexMapConfig::Rectangular {
+        check_shape_consistency(HexGridConfig::Rectangular {
             width: 4,
             height: 3,
             wrapping: None,
             orientation: Orientation::FlatTop,
         });
 
-        check_shape_consistency(HexMapConfig::Hexagon {
+        check_shape_consistency(HexGridConfig::Hexagon {
             radius: 2,
             orientation: Orientation::FlatTop,
         });
 
         let mask = ShapeMask::from_ascii(0, 0, &["##.", ".##"], '#').unwrap();
-        check_shape_consistency(HexMapConfig::CustomMask {
+        check_shape_consistency(HexGridConfig::CustomMask {
             mask,
             wrapping: None,
             orientation: Orientation::FlatTop,
@@ -1802,16 +1802,16 @@ mod tests {
     #[test]
     fn try_from_config_and_from_config_agree() {
         // For valid configs, try_from_config (Result) and from_config (panic) should produce identical maps.
-        let config = HexMapConfig::Rectangular {
+        let config = HexGridConfig::Rectangular {
             width: 5,
             height: 4,
             wrapping: None,
             orientation: Orientation::FlatTop,
         };
 
-        let map_try = HexMap::try_from_config(config.clone(), |c| c.q * 10 + c.r)
+        let map_try = HexGrid::try_from_config(config.clone(), |c| c.q * 10 + c.r)
             .expect("try_from_config should not fail for valid config");
-        let map_from = HexMap::from_config(config, |c| c.q * 10 + c.r);
+        let map_from = HexGrid::from_config(config, |c| c.q * 10 + c.r);
 
         assert_eq!(map_try.len(), map_from.len());
         assert_eq!(map_try.dimensions(), map_from.dimensions());

@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 use std::ops::Index;
 
 use crate::cube_coord::linedraw_visit;
-use crate::{CubeCoord, HexMap, ring_iter};
+use crate::{CubeCoord, HexGrid, ring_iter};
 
 struct CallbackValidation;
 
@@ -305,7 +305,7 @@ struct SearchOutcome {
 }
 
 fn run_search_engine<T, F, H>(
-    map: &HexMap<T>,
+    map: &HexGrid<T>,
     start: CubeCoord,
     start_idx: usize,
     config: SearchConfig,
@@ -418,7 +418,7 @@ where
 /// Does not panic, but if the map is incomplete (doesn't trace back to start),
 /// the returned path will be shorter than expected.
 fn reconstruct_path(
-    map: &HexMap<impl Sized>,
+    map: &HexGrid<impl Sized>,
     came_from: &[Option<usize>],
     goal_idx: usize,
 ) -> Vec<CubeCoord> {
@@ -467,7 +467,7 @@ fn reconstruct_path(
 /// Time: O(n log n) where n is the number of tiles explored.
 /// Space: O(n) for the open/closed sets and cost maps.
 pub fn astar<T, F, H>(
-    map: &HexMap<T>,
+    map: &HexGrid<T>,
     start: CubeCoord,
     goal: CubeCoord,
     cost_fn: F,
@@ -513,7 +513,7 @@ where
 /// `(distance, previous_coord)` tuples.
 /// The previous coordinate can be used to reconstruct the shortest path.
 pub fn dijkstra<T, F>(
-    map: &HexMap<T>,
+    map: &HexGrid<T>,
     start: CubeCoord,
     cost_fn: F,
     max_cost: f32,
@@ -584,7 +584,7 @@ where
 /// # Complexity
 /// O(distance(from, to)) due to the linedraw algorithm and blocked checks.
 pub fn has_line_of_sight<T, F>(
-    map: &HexMap<T>,
+    map: &HexGrid<T>,
     from: CubeCoord,
     to: CubeCoord,
     blocked_fn: F,
@@ -617,7 +617,7 @@ where
 /// area because each traversed segment is visited once per ray rather than once
 /// per target tile.
 pub fn visible_tiles<T, F>(
-    map: &HexMap<T>,
+    map: &HexGrid<T>,
     origin: CubeCoord,
     radius: i32,
     blocks_vision: F,
@@ -688,7 +688,7 @@ where
 ///
 /// # Complexity
 /// O(n² * d) where n is the path length and d is average distance for linedraw checks.
-pub fn smooth_path<T, F>(path: &Path, map: &HexMap<T>, blocked_fn: F) -> Path
+pub fn smooth_path<T, F>(path: &Path, map: &HexGrid<T>, blocked_fn: F) -> Path
 where
     F: Fn(CubeCoord) -> bool,
 {
@@ -767,11 +767,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HexMap, HexMapConfig, Orientation};
+    use crate::{HexGrid, HexGridConfig, Orientation};
 
-    fn rect_map(width: i32, height: i32) -> HexMap<()> {
-        HexMap::from_config(
-            HexMapConfig::Rectangular {
+    fn rect_map(width: i32, height: i32) -> HexGrid<()> {
+        HexGrid::from_config(
+            HexGridConfig::Rectangular {
                 width,
                 height,
                 wrapping: None,
@@ -781,9 +781,9 @@ mod tests {
         )
     }
 
-    fn rect_bool_map(width: i32, height: i32, fill: bool) -> HexMap<bool> {
-        HexMap::from_config(
-            HexMapConfig::Rectangular {
+    fn rect_bool_map(width: i32, height: i32, fill: bool) -> HexGrid<bool> {
+        HexGrid::from_config(
+            HexGridConfig::Rectangular {
                 width,
                 height,
                 wrapping: None,
