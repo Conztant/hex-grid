@@ -1,11 +1,9 @@
 mod cube_coord;
-mod fov;
 mod hex_map;
 mod layout;
 pub mod pathfinding;
 
 pub use cube_coord::{CubeCoord, Orientation, DIAGONAL_DIRECTIONS, DIRECTIONS};
-pub use fov::visible_tiles;
 pub use hex_map::{
     CoordsInRangeIter, HexMap, HexMapBuildError, HexMapConfig, RingIter, ShapeMask,
     SpiralIter, WrappingMode, coords_in_range, coords_in_range_iter, ring, ring_iter,
@@ -15,7 +13,7 @@ pub use layout::{HexLayout, PixelCoord};
 pub use pathfinding::{
     DistanceEntry, DistanceMap, Path, TileMovementCost, astar,
     dijkstra, has_line_of_sight,
-    smooth_path,
+    smooth_path, visible_tiles,
 };
 
 #[cfg(test)]

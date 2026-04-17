@@ -82,52 +82,37 @@ const LINEDRAW_NUDGE_Q: f64 = 1e-6;
 const LINEDRAW_NUDGE_R: f64 = 2e-6;
 const LINEDRAW_NUDGE_S: f64 = -3e-6;
 
-/// Floating-point version of cube coordinates used for intermediate calculations.
-///
-/// This struct is used internally during line-drawing and interpolation operations
-/// where fractional coordinates are necessary before rounding back to integer cube coordinates.
-/// It maintains the cube coordinate invariant that q + r + s ≈ 0 (within floating-point precision).
-#[derive(Copy, Clone, Debug)]
-struct FloatCubeCoord {
-    /// Floating-point q-axis component.
-    q: f64,
-    /// Floating-point r-axis component.
-    r: f64,
-    /// Floating-point s-axis component.
-    s: f64,
-}
+pub(crate) fn linedraw_visit<F>(from: CubeCoord, to: CubeCoord, mut visit: F) -> bool
+where
+    F: FnMut(CubeCoord) -> bool,
+{
+    let n = from.distance(to);
+    if n == 0 {
+        return visit(from);
+    }
 
-impl FloatCubeCoord {
-    /// Linear interpolation between two floating-point coordinates.
-    ///
-    /// Computes `a + t * (b - a)` for each axis, where t=0 gives `a` and t=1 gives `b`.
-    /// Used during line-drawing to compute intermediate points along a line.
-    fn lerp(a: Self, b: Self, t: f64) -> Self {
-        Self {
-            q: a.q + (b.q - a.q) * t,
-            r: a.r + (b.r - a.r) * t,
-            s: a.s + (b.s - a.s) * t,
+    let aq = from.q as f64 + LINEDRAW_NUDGE_Q;
+    let ar = from.r as f64 + LINEDRAW_NUDGE_R;
+    let as_ = from.s as f64 + LINEDRAW_NUDGE_S;
+
+    let bq = to.q as f64;
+    let br = to.r as f64;
+    let bs = to.s as f64;
+
+    let step = 1.0 / n as f64;
+    for i in 0..=n {
+        let t = step * i as f64;
+        let coord = CubeCoord::round_fractional(
+            aq + (bq - aq) * t,
+            ar + (br - ar) * t,
+            as_ + (bs - as_) * t,
+        );
+        if !visit(coord) {
+            return false;
         }
     }
 
-    /// Rounds fractional coordinates to the nearest integer cube coordinate.
-    ///
-    /// Uses a tie-breaking strategy: rounds each axis independently, then corrects
-    /// the axis with the largest rounding error to maintain the cube invariant (q + r + s = 0).
-    /// This ensures a valid integer cube coordinate is always returned.
-    fn round(self) -> CubeCoord {
-        CubeCoord::round_fractional(self.q, self.r, self.s)
-    }
-}
-
-impl From<CubeCoord> for FloatCubeCoord {
-    fn from(c: CubeCoord) -> Self {
-        Self {
-            q: c.q as f64,
-            r: c.r as f64,
-            s: c.s as f64,
-        }
-    }
+    true
 }
 
 impl CubeCoord {
@@ -323,22 +308,12 @@ impl CubeCoord {
     /// # Complexity
     /// O(distance(self, other)) due to the linear interpolation and rounding.
     pub fn linedraw(self, other: Self) -> Vec<Self> {
-        let n = self.distance(other);
-        if n == 0 {
-            return vec![self];
-        }
-
-        let a = FloatCubeCoord {
-            q: self.q as f64 + LINEDRAW_NUDGE_Q,
-            r: self.r as f64 + LINEDRAW_NUDGE_R,
-            s: self.s as f64 + LINEDRAW_NUDGE_S,
-        };
-        let b = FloatCubeCoord::from(other);
-
-        let step = 1.0 / n as f64;
-        (0..=n)
-            .map(|i| FloatCubeCoord::lerp(a, b, step * i as f64).round())
-            .collect()
+        let mut line = Vec::with_capacity((self.distance(other) + 1) as usize);
+        linedraw_visit(self, other, |coord| {
+            line.push(coord);
+            true
+        });
+        line
     }
 
     /// Wraps this coordinate on the q-axis for cylindrical wrapping.

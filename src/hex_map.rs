@@ -1,6 +1,4 @@
 use crate::{CubeCoord, Orientation};
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 
 /// Iterator over all coordinates within `radius` of `center` (inclusive).
 pub struct CoordsInRangeIter {
@@ -974,105 +972,28 @@ impl<T> HexMap<T> {
             return Vec::new();
         }
 
-        let mut reachable = vec![start];
-
-        let Some(start_idx) = self.storage_index(start) else {
-            return reachable;
+        let Some(_) = self.storage_index(start) else {
+            return vec![start];
         };
 
-        #[derive(Copy, Clone, Debug)]
-        struct QueueNode {
-            idx: usize,
-            cost: f32,
-        }
+        let distances = crate::pathfinding::dijkstra(self, start, cost_fn, max_cost);
 
-        impl Eq for QueueNode {}
-
-        impl PartialEq for QueueNode {
-            fn eq(&self, other: &Self) -> bool {
-                self.idx == other.idx && self.cost == other.cost
-            }
-        }
-
-        impl Ord for QueueNode {
-            fn cmp(&self, other: &Self) -> Ordering {
-                // Reverse ordering for min-heap behavior with BinaryHeap.
-                other.cost.partial_cmp(&self.cost).unwrap_or(Ordering::Equal)
-            }
-        }
-
-        impl PartialOrd for QueueNode {
-            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-                Some(self.cmp(other))
-            }
-        }
-
-        let storage_len = self.storage_len();
-        let mut best_cost = vec![f32::INFINITY; storage_len];
-        let mut heap = BinaryHeap::new();
-
-        best_cost[start_idx] = 0.0;
-        heap.push(QueueNode {
-            idx: start_idx,
-            cost: 0.0,
-        });
-
-        while let Some(QueueNode { idx, cost }) = heap.pop() {
-            if cost > max_cost {
-                break;
-            }
-
-            if cost > best_cost[idx] {
-                continue;
-            }
-
-            let Some(current) = self.coord_for_storage_index(idx) else {
-                continue;
-            };
-
-            for neighbor in self.valid_neighbors(current) {
-                let Some(neighbor_idx) = self.storage_index(neighbor) else {
-                    continue;
-                };
-
-                let step_cost = cost_fn(neighbor);
-                if !step_cost.is_finite() || step_cost < 0.0 {
-                    continue;
-                }
-
-                let new_cost = cost + step_cost;
-                if new_cost > max_cost || new_cost >= best_cost[neighbor_idx] {
-                    continue;
-                }
-
-                best_cost[neighbor_idx] = new_cost;
-                heap.push(QueueNode {
-                    idx: neighbor_idx,
-                    cost: new_cost,
-                });
-            }
-        }
-
-        let mut reachable_with_costs = Vec::new();
-        for idx in 0..storage_len {
-            let cost = best_cost[idx];
-            if cost.is_finite() && cost <= max_cost {
-                if let Some(coord) = self.coord_for_storage_index(idx) {
-                    reachable_with_costs.push((coord, cost));
-                }
-            }
-        }
+        let mut reachable_with_costs: Vec<(CubeCoord, f32)> = distances
+            .iter()
+            .map(|(coord, entry)| (*coord, entry.cost))
+            .collect();
 
         reachable_with_costs.sort_by(|(a_coord, a_cost), (b_coord, b_cost)| {
             a_cost
                 .partial_cmp(b_cost)
-                .unwrap_or(Ordering::Equal)
+                .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a_coord.cmp(b_coord))
         });
 
-        reachable.clear();
-        reachable.extend(reachable_with_costs.into_iter().map(|(coord, _)| coord));
-        reachable
+        reachable_with_costs
+            .into_iter()
+            .map(|(coord, _)| coord)
+            .collect()
     }
 }
 
@@ -1084,6 +1005,8 @@ impl<T> Default for HexMap<T> {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Debug;
+
     use super::{
         HexMap, HexMapBuildError, HexMapConfig, ShapeMask, WrappingMode, coords_in_range,
         coords_in_range_iter, ring, ring_iter, spiral, spiral_iter,
@@ -1106,6 +1029,39 @@ mod tests {
         }
     }
 
+    fn assert_map_contains_all<T>(map: &HexMap<T>, coords: &[(i32, i32)]) {
+        for &(q, r) in coords {
+            assert!(map.contains(CubeCoord::from_axial(q, r)));
+        }
+    }
+
+    fn assert_map_contains_none<T>(map: &HexMap<T>, coords: &[(i32, i32)]) {
+        for &(q, r) in coords {
+            assert!(!map.contains(CubeCoord::from_axial(q, r)));
+        }
+    }
+
+    fn assert_coords_present(actual: &[CubeCoord], expected: &[CubeCoord]) {
+        for coord in expected {
+            assert!(actual.contains(coord));
+        }
+    }
+
+    fn assert_coords_absent(actual: &[CubeCoord], expected_absent: &[CubeCoord]) {
+        for coord in expected_absent {
+            assert!(!actual.contains(coord));
+        }
+    }
+
+    fn assert_tile_values<T>(map: &HexMap<T>, expected: &[(i32, i32, T)])
+    where
+        T: PartialEq + Debug,
+    {
+        for &(q, r, ref value) in expected {
+            assert_eq!(map.get(CubeCoord::from_axial(q, r)), Some(value));
+        }
+    }
+
     #[test]
     fn rectangular_grid_creates_correct_tile_count() {
         let map = HexMap::from_config(rectangular_config(10, 8), |_| ());
@@ -1116,23 +1072,15 @@ mod tests {
     fn rectangular_grid_coordinates_are_correct() {
         let map = HexMap::from_config(rectangular_config(3, 2), |coord| coord);
 
-        assert!(map.contains(CubeCoord::from_axial(0, 0)));
-        assert!(map.contains(CubeCoord::from_axial(2, 0)));
-        assert!(map.contains(CubeCoord::from_axial(0, 1)));
-        assert!(map.contains(CubeCoord::from_axial(2, 1)));
-
-        assert!(!map.contains(CubeCoord::from_axial(3, 0)));
-        assert!(!map.contains(CubeCoord::from_axial(0, 2)));
+        assert_map_contains_all(&map, &[(0, 0), (2, 0), (0, 1), (2, 1)]);
+        assert_map_contains_none(&map, &[(3, 0), (0, 2)]);
     }
 
     #[test]
     fn rectangular_grid_with_value_payload() {
         let map = HexMap::from_config(rectangular_config(2, 2), |coord| coord.q + coord.r);
 
-        assert_eq!(map.get(CubeCoord::from_axial(0, 0)), Some(&0));
-        assert_eq!(map.get(CubeCoord::from_axial(1, 0)), Some(&1));
-        assert_eq!(map.get(CubeCoord::from_axial(0, 1)), Some(&1));
-        assert_eq!(map.get(CubeCoord::from_axial(1, 1)), Some(&2));
+        assert_tile_values(&map, &[(0, 0, 0), (1, 0, 1), (0, 1, 1), (1, 1, 2)]);
     }
 
     #[test]
@@ -1182,13 +1130,8 @@ mod tests {
     fn hexagon_radius_properties() {
         // Test coordinates and payload for radius 1 and 2
         let map2 = HexMap::from_config(hexagon_config(2), |coord| coord);
-        assert!(map2.contains(CubeCoord::from_axial(0, 0)));
-        assert!(map2.contains(CubeCoord::from_axial(2, 0)));
-        assert!(map2.contains(CubeCoord::from_axial(-2, 0)));
-        assert!(map2.contains(CubeCoord::from_axial(0, 2)));
-        assert!(map2.contains(CubeCoord::from_axial(0, -2)));
-        assert!(!map2.contains(CubeCoord::from_axial(3, 0)));
-        assert!(!map2.contains(CubeCoord::from_axial(2, 1)));
+        assert_map_contains_all(&map2, &[(0, 0), (2, 0), (-2, 0), (0, 2), (0, -2)]);
+        assert_map_contains_none(&map2, &[(3, 0), (2, 1)]);
 
         let map1: HexMap<i32> = HexMap::from_config(hexagon_config(1), |coord| coord.q + coord.r);
         assert_eq!(map1.get(CubeCoord::from_axial(0, 0)), Some(&0));
@@ -1200,9 +1143,7 @@ mod tests {
         let corners = vec![
             (3, 0), (-3, 0), (0, 3), (0, -3), (3, -3), (-3, 3),
         ];
-        for (q, r) in corners {
-            assert!(map3.contains(CubeCoord::from_axial(q, r)));
-        }
+        assert_map_contains_all(&map3, &corners);
     }
 
     #[test]
@@ -1306,9 +1247,7 @@ mod tests {
         let reachable = map.reachable(origin, 2, |_| false);
         let expected = coords_in_range(origin, 2);
         assert_eq!(reachable.len(), expected.len());
-        for coord in expected {
-            assert!(reachable.contains(&coord));
-        }
+        assert_coords_present(&reachable, &expected);
     }
 
     #[test]
@@ -1368,10 +1307,8 @@ mod tests {
             }
         });
 
-        assert!(reachable.contains(&origin));
-        assert!(!reachable.contains(&expensive));
-        assert!(!reachable.contains(&blocked));
-        assert!(reachable.contains(&CubeCoord::direction(2)));
+        assert_coords_present(&reachable, &[origin, CubeCoord::direction(2)]);
+        assert_coords_absent(&reachable, &[expensive, blocked]);
     }
 
     #[test]

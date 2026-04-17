@@ -2,21 +2,26 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::Index;
 
-use crate::{CubeCoord, HexMap};
+use crate::cube_coord::linedraw_visit;
+use crate::{CubeCoord, HexMap, coords_in_range};
 
-fn normalized_step_cost(cost: f32) -> Option<f32> {
-    if cost.is_finite() && cost >= 0.0 {
-        Some(cost)
-    } else {
-        None
+struct CallbackValidation;
+
+impl CallbackValidation {
+    fn non_negative_finite(value: f32) -> Option<f32> {
+        if value.is_finite() && value >= 0.0 {
+            Some(value)
+        } else {
+            None
+        }
     }
-}
 
-fn normalized_heuristic(heuristic: f32) -> f32 {
-    if heuristic.is_finite() && heuristic >= 0.0 {
-        heuristic
-    } else {
-        0.0
+    fn step_cost(value: f32) -> Option<f32> {
+        Self::non_negative_finite(value)
+    }
+
+    fn heuristic(value: f32) -> f32 {
+        Self::non_negative_finite(value).unwrap_or(0.0)
     }
 }
 
@@ -172,44 +177,36 @@ impl Path {
     }
 }
 
-/// Internal state node used by the A* pathfinding algorithm.
-///
-/// Tracks a candidate coordinate being explored along with its cost metrics:
-/// - `g_cost`: The actual cost from the start coordinate
-/// - `f_cost`: The estimated total cost (g_cost + heuristic estimate to goal)
-///
-/// This struct is used in a priority queue where lower f_cost values indicate
-/// more promising paths to explore first.
+/// Internal priority-queue node used by the shared search engine.
 #[derive(Clone, Debug)]
-struct AStarNode {
+struct SearchNode {
     /// The hex coordinate this node represents.
     coord: CubeCoord,
     /// Dense storage index for the coordinate.
     idx: usize,
-    /// The actual cost traveled from the start coordinate.
-    g_cost: f32,
-    /// The estimated total cost: g_cost + heuristic(coord, goal).
-    /// Used for Ord comparisons to prioritize exploration.
-    f_cost: f32,
+    /// The actual accumulated movement cost from start.
+    cost: f32,
+    /// Priority value used by the heap: cost + heuristic.
+    priority: f32,
 }
 
-impl Eq for AStarNode {}
+impl Eq for SearchNode {}
 
-impl PartialEq for AStarNode {
+impl PartialEq for SearchNode {
     fn eq(&self, other: &Self) -> bool {
-        self.coord == other.coord && self.f_cost == other.f_cost
+        self.coord == other.coord && self.priority == other.priority
     }
 }
 
-impl Ord for AStarNode {
-    /// Comparison based on f_cost for use in a min-heap priority queue.
+impl Ord for SearchNode {
+    /// Comparison based on priority for use in a min-heap priority queue.
     ///
     /// Returns reverse ordering (other vs self rather than self vs other) so that
     /// when used with Rust's max-heap BinaryHeap, the node with the LOWEST f_cost
     /// is popped first (min-heap behavior).
     ///
     /// # Safety Note: NaN Handling
-    /// In valid A* usage, f_cost should never be NaN because:
+    /// In valid search usage, priority should never be NaN because:
     /// - Heuristic estimates should be finite non-negative numbers
     /// - Cost functions return either finite positive values or f32::INFINITY
     /// - The sum of finite and INFINITY produces INFINITY (never NaN)
@@ -218,14 +215,142 @@ impl Ord for AStarNode {
     /// Callers should ensure their cost and heuristic functions never produce NaN.
     fn cmp(&self, other: &Self) -> Ordering {
         // Reverse ordering for min-heap behavior
-        other.f_cost.partial_cmp(&self.f_cost).unwrap_or(Ordering::Equal)
+        other
+            .priority
+            .partial_cmp(&self.priority)
+            .unwrap_or(Ordering::Equal)
     }
 }
 
-impl PartialOrd for AStarNode {
-    /// Partial comparison for A* nodes, delegating to total order.
+impl PartialOrd for SearchNode {
+    /// Partial comparison for search nodes, delegating to total order.
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SearchConfig {
+    max_cost: f32,
+    goal_idx: Option<usize>,
+    use_closed_set: bool,
+}
+
+impl SearchConfig {
+    fn astar(goal_idx: usize) -> Self {
+        Self {
+            max_cost: f32::INFINITY,
+            goal_idx: Some(goal_idx),
+            use_closed_set: true,
+        }
+    }
+
+    fn dijkstra(max_cost: f32) -> Self {
+        Self {
+            max_cost,
+            goal_idx: None,
+            use_closed_set: false,
+        }
+    }
+}
+
+struct SearchOutcome {
+    best_costs: Vec<f32>,
+    predecessors: Vec<Option<usize>>,
+    reached_goal_cost: Option<f32>,
+}
+
+fn run_search_engine<T, F, H>(
+    map: &HexMap<T>,
+    start: CubeCoord,
+    start_idx: usize,
+    config: SearchConfig,
+    cost_fn: F,
+    heuristic_fn: H,
+) -> SearchOutcome
+where
+    F: Fn(CubeCoord) -> f32,
+    H: Fn(CubeCoord) -> f32,
+{
+    let storage_len = map.storage_len();
+    let mut open_set = BinaryHeap::new();
+    let mut closed_set = vec![false; storage_len];
+    let mut best_costs = vec![f32::INFINITY; storage_len];
+    let mut predecessors = vec![None; storage_len];
+
+    best_costs[start_idx] = 0.0;
+    open_set.push(SearchNode {
+        coord: start,
+        idx: start_idx,
+        cost: 0.0,
+        priority: CallbackValidation::heuristic(heuristic_fn(start)),
+    });
+
+    while let Some(SearchNode {
+        coord: current,
+        idx: current_idx,
+        cost: current_cost,
+        ..
+    }) = open_set.pop()
+    {
+        if current_cost > config.max_cost {
+            break;
+        }
+
+        if current_cost > best_costs[current_idx] {
+            continue;
+        }
+
+        if let Some(goal) = config.goal_idx {
+            if current_idx == goal {
+                return SearchOutcome {
+                    best_costs,
+                    predecessors,
+                    reached_goal_cost: Some(current_cost),
+                };
+            }
+        }
+
+        if config.use_closed_set {
+            if closed_set[current_idx] {
+                continue;
+            }
+            closed_set[current_idx] = true;
+        }
+
+        for neighbor in map.valid_neighbors(current) {
+            let Some(neighbor_idx) = map.storage_index(neighbor) else {
+                continue;
+            };
+
+            if config.use_closed_set && closed_set[neighbor_idx] {
+                continue;
+            }
+
+            let Some(step_cost) = CallbackValidation::step_cost(cost_fn(neighbor)) else {
+                continue;
+            };
+
+            let new_cost = current_cost + step_cost;
+            if !new_cost.is_finite() || new_cost > config.max_cost || new_cost >= best_costs[neighbor_idx] {
+                continue;
+            }
+
+            best_costs[neighbor_idx] = new_cost;
+            predecessors[neighbor_idx] = Some(current_idx);
+            open_set.push(SearchNode {
+                coord: neighbor,
+                idx: neighbor_idx,
+                cost: new_cost,
+                priority: new_cost + CallbackValidation::heuristic(heuristic_fn(neighbor)),
+            });
+        }
+    }
+
+    SearchOutcome {
+        best_costs,
+        predecessors,
+        reached_goal_cost: None,
     }
 }
 
@@ -304,80 +429,23 @@ where
     F: Fn(CubeCoord) -> f32,
     H: Fn(CubeCoord) -> f32,
 {
-    let Some(start_idx) = map.storage_index(start) else {
-        return None;
-    };
-    let Some(goal_idx) = map.storage_index(goal) else {
-        return None;
-    };
+    let start_idx = map.storage_index(start)?;
+    let goal_idx = map.storage_index(goal)?;
 
-    let storage_len = map.storage_len();
+    let outcome = run_search_engine(
+        map,
+        start,
+        start_idx,
+        SearchConfig::astar(goal_idx),
+        cost_fn,
+        heuristic_fn,
+    );
 
-    let mut open_set = BinaryHeap::new();
-    let mut closed_set = vec![false; storage_len];
-    let mut came_from = vec![None; storage_len];
-    let mut g_costs = vec![f32::INFINITY; storage_len];
-
-    open_set.push(AStarNode {
-        coord: start,
-        idx: start_idx,
-        g_cost: 0.0,
-        f_cost: normalized_heuristic(heuristic_fn(start)),
-    });
-    g_costs[start_idx] = 0.0;
-
-    while let Some(AStarNode {
-        coord: current,
-        idx: current_idx,
-        g_cost,
-        ..
-    }) = open_set.pop()
-    {
-        if current_idx == goal_idx {
-            return Some(Path::new(reconstruct_path(map, &came_from, goal_idx), g_cost));
-        }
-
-        if closed_set[current_idx] {
-            continue;
-        }
-
-        closed_set[current_idx] = true;
-
-        for neighbor in map.valid_neighbors(current) {
-            let Some(neighbor_idx) = map.storage_index(neighbor) else {
-                continue;
-            };
-
-            if closed_set[neighbor_idx] {
-                continue;
-            }
-
-            let Some(neighbor_cost) = normalized_step_cost(cost_fn(neighbor)) else {
-                continue; // Impassable
-            };
-
-            let tentative_g = g_cost + neighbor_cost;
-            if !tentative_g.is_finite() {
-                continue;
-            }
-
-            if tentative_g >= g_costs[neighbor_idx] {
-                continue;
-            }
-
-            came_from[neighbor_idx] = Some(current_idx);
-            g_costs[neighbor_idx] = tentative_g;
-
-            open_set.push(AStarNode {
-                coord: neighbor,
-                idx: neighbor_idx,
-                g_cost: tentative_g,
-                f_cost: tentative_g + normalized_heuristic(heuristic_fn(neighbor)),
-            });
-        }
-    }
-
-    None
+    let goal_cost = outcome.reached_goal_cost?;
+    Some(Path::new(
+        reconstruct_path(map, &outcome.predecessors, goal_idx),
+        goal_cost,
+    ))
 }
 
 /// Computes shortest distances from a source tile to all reachable tiles using Dijkstra's algorithm.
@@ -413,73 +481,23 @@ where
         return DistanceMap::default();
     };
 
-    let storage_len = map.storage_len();
-    let mut distances = vec![f32::INFINITY; storage_len];
-    let mut predecessors = vec![None; storage_len];
-    let mut unvisited = BinaryHeap::new();
-
-    distances[start_idx] = 0.0;
-    unvisited.push(std::cmp::Reverse(AStarNode {
-        coord: start,
-        idx: start_idx,
-        g_cost: 0.0,
-        f_cost: 0.0,
-    }));
-
-    while let Some(std::cmp::Reverse(AStarNode {
-        coord: current,
-        idx: current_idx,
-        g_cost,
-        ..
-    })) = unvisited.pop()
-    {
-        if g_cost > max_cost {
-            break;
-        }
-
-        if g_cost > distances[current_idx] {
-            continue; // Already processed with better cost
-        }
-
-        for neighbor in map.valid_neighbors(current) {
-            let Some(neighbor_idx) = map.storage_index(neighbor) else {
-                continue;
-            };
-
-            let Some(neighbor_cost) = normalized_step_cost(cost_fn(neighbor)) else {
-                continue; // Impassable
-            };
-
-            let new_dist = g_cost + neighbor_cost;
-            if !new_dist.is_finite() {
-                continue;
-            }
-
-            if new_dist > max_cost {
-                continue;
-            }
-
-            if new_dist < distances[neighbor_idx] {
-                distances[neighbor_idx] = new_dist;
-                predecessors[neighbor_idx] = Some(current_idx);
-                unvisited.push(std::cmp::Reverse(AStarNode {
-                    coord: neighbor,
-                    idx: neighbor_idx,
-                    g_cost: new_dist,
-                    f_cost: new_dist,
-                }));
-            }
-        }
-    }
+    let outcome = run_search_engine(
+        map,
+        start,
+        start_idx,
+        SearchConfig::dijkstra(max_cost),
+        cost_fn,
+        |_| 0.0,
+    );
 
     let mut entries = Vec::new();
-    for idx in 0..storage_len {
-        let dist = distances[idx];
+    for idx in 0..map.storage_len() {
+        let dist = outcome.best_costs[idx];
         if dist.is_finite() {
             let coord = map
                 .coord_for_storage_index(idx)
                 .expect("reachable distance must reference active tile");
-            let pred = predecessors[idx]
+            let pred = outcome.predecessors[idx]
                 .and_then(|pred_idx| map.coord_for_storage_index(pred_idx));
             entries.push((coord, DistanceEntry { cost: dist, predecessor: pred }));
         }
@@ -525,38 +543,41 @@ where
         return false;
     }
 
-    // Avoid allocating the full line vector on every LOS check.
-    let n = from.distance(to);
-    if n <= 1 {
+    if from.distance(to) <= 1 {
         return true;
     }
 
-    const LINEDRAW_NUDGE_Q: f64 = 1e-6;
-    const LINEDRAW_NUDGE_R: f64 = 2e-6;
-    const LINEDRAW_NUDGE_S: f64 = -3e-6;
+    let mut index = 0;
+    linedraw_visit(from, to, |coord| {
+        let on_endpoint = index == 0 || coord == to;
+        index += 1;
+        on_endpoint || !blocked_fn(coord)
+    })
+}
 
-    let aq = from.q as f64 + LINEDRAW_NUDGE_Q;
-    let ar = from.r as f64 + LINEDRAW_NUDGE_R;
-    let as_ = from.s as f64 + LINEDRAW_NUDGE_S;
-
-    let bq = to.q as f64;
-    let br = to.r as f64;
-    let bs = to.s as f64;
-
-    let step = 1.0 / n as f64;
-    for i in 1..n {
-        let t = step * i as f64;
-        let coord = CubeCoord::round_fractional(
-            aq + (bq - aq) * t,
-            ar + (br - ar) * t,
-            as_ + (bs - as_) * t,
-        );
-        if blocked_fn(coord) {
-            return false;
-        }
+/// Returns all tiles visible from origin up to radius using raycast LOS checks.
+///
+/// A tile is visible if:
+/// 1. It is within the specified radius from origin
+/// 2. It exists in the map
+/// 3. There is a clear line-of-sight from origin to the tile
+pub fn visible_tiles<T, F>(
+    map: &HexMap<T>,
+    origin: CubeCoord,
+    radius: i32,
+    blocks_vision: F,
+) -> Vec<CubeCoord>
+where
+    F: Fn(CubeCoord) -> bool,
+{
+    if radius < 0 || !map.contains(origin) {
+        return Vec::new();
     }
 
-    true
+    coords_in_range(origin, radius)
+        .into_iter()
+        .filter(|&coord| has_line_of_sight(map, origin, coord, &blocks_vision))
+        .collect()
 }
 
 /// Smooths a path by removing unnecessary waypoints while maintaining connectivity.
@@ -624,13 +645,51 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HexMap, HexMapConfig};
+    use crate::{HexMap, HexMapConfig, Orientation};
+
+    fn rect_map(width: i32, height: i32) -> HexMap<()> {
+        HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width,
+                height,
+                wrapping: None,
+                orientation: Orientation::FlatTop,
+            },
+            |_| (),
+        )
+    }
+
+    fn rect_bool_map(width: i32, height: i32, fill: bool) -> HexMap<bool> {
+        HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width,
+                height,
+                wrapping: None,
+                orientation: Orientation::FlatTop,
+            },
+            |_| fill,
+        )
+    }
+
+    fn axial(q: i32, r: i32) -> CubeCoord {
+        CubeCoord::from_axial(q, r)
+    }
+
+    fn assert_path_endpoints(path: &Path, start: CubeCoord, goal: CubeCoord) {
+        assert_eq!(path.coords.first(), Some(&start));
+        assert_eq!(path.coords.last(), Some(&goal));
+    }
+
+    fn assert_distance_present(distances: &DistanceMap, coord: CubeCoord, expected_cost: f32) {
+        assert!(distances.get(coord).is_some());
+        assert_eq!(distances[coord].cost, expected_cost);
+    }
 
     #[test]
     fn test_path_creation() {
         let coords = vec![
-            CubeCoord::from_axial(0, 0),
-            CubeCoord::from_axial(1, 0),
+            axial(0, 0),
+            axial(1, 0),
         ];
         let path = Path::new(coords.clone(), 2.0);
         assert_eq!(path.len(), 1);
@@ -640,24 +699,24 @@ mod tests {
     #[test]
     fn test_path_reversed() {
         let coords = vec![
-            CubeCoord::from_axial(0, 0),
-            CubeCoord::from_axial(1, 0),
-            CubeCoord::from_axial(2, 0),
+            axial(0, 0),
+            axial(1, 0),
+            axial(2, 0),
         ];
         let path = Path::new(coords, 3.0);
         let reversed = path.reversed();
-        assert_eq!(reversed.coords[0], CubeCoord::from_axial(2, 0));
-        assert_eq!(reversed.coords[2], CubeCoord::from_axial(0, 0));
+        assert_eq!(reversed.coords[0], axial(2, 0));
+        assert_eq!(reversed.coords[2], axial(0, 0));
     }
 
     #[test]
     fn test_path_subpath_scales_cost_by_steps() {
         let path = Path::new(
             vec![
-                CubeCoord::from_axial(0, 0),
-                CubeCoord::from_axial(1, 0),
-                CubeCoord::from_axial(2, 0),
-                CubeCoord::from_axial(3, 0),
+                axial(0, 0),
+                axial(1, 0),
+                axial(2, 0),
+                axial(3, 0),
             ],
             12.0,
         );
@@ -670,7 +729,7 @@ mod tests {
 
     #[test]
     fn test_path_subpath_out_of_bounds_is_empty() {
-        let path = Path::new(vec![CubeCoord::from_axial(0, 0)], 3.0);
+        let path = Path::new(vec![axial(0, 0)], 3.0);
         let sub = path.subpath(2, 3);
         assert!(sub.is_empty());
         assert_eq!(sub.cost(), 0.0);
@@ -678,17 +737,9 @@ mod tests {
 
     #[test]
     fn test_astar_simple() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
-        let start = CubeCoord::from_axial(0, 0);
-        let goal = CubeCoord::from_axial(2, 0);
+        let map = rect_map(5, 5);
+        let start = axial(0, 0);
+        let goal = axial(2, 0);
 
         let path = astar(
             &map,
@@ -700,51 +751,32 @@ mod tests {
 
         assert!(path.is_some());
         let p = path.unwrap();
-        assert_eq!(p.coords.first(), Some(&start));
-        assert_eq!(p.coords.last(), Some(&goal));
+        assert_path_endpoints(&p, start, goal);
     }
 
     #[test]
     fn test_dijkstra_simple() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
-        let start = CubeCoord::from_axial(0, 0);
+        let map = rect_map(5, 5);
+        let start = axial(0, 0);
 
         let distances = dijkstra(&map, start, |_| 1.0, f32::INFINITY);
 
-        assert!(distances.get(start).is_some());
-        assert_eq!(distances[start].cost, 0.0); // Distance to self is 0
-        assert!(distances.get(CubeCoord::from_axial(1, 0)).is_some());
-        assert_eq!(distances[CubeCoord::from_axial(1, 0)].cost, 1.0); // 1 step away
+        assert_distance_present(&distances, start, 0.0); // Distance to self is 0
+        assert_distance_present(&distances, axial(1, 0), 1.0); // 1 step away
     }
 
     #[test]
     fn test_astar_ignores_invalid_costs_and_heuristics() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
-        let start = CubeCoord::from_axial(0, 0);
-        let goal = CubeCoord::from_axial(2, 0);
+        let map = rect_map(5, 5);
+        let start = axial(0, 0);
+        let goal = axial(2, 0);
 
         let path = astar(
             &map,
             start,
             goal,
             |coord| {
-                if coord == CubeCoord::from_axial(1, 0) {
+                if coord == axial(1, 0) {
                     f32::NAN
                 } else {
                     1.0
@@ -755,28 +787,19 @@ mod tests {
 
         assert!(path.is_some());
         let p = path.unwrap();
-        assert_eq!(p.coords.first(), Some(&start));
-        assert_eq!(p.coords.last(), Some(&goal));
+        assert_path_endpoints(&p, start, goal);
     }
 
     #[test]
     fn test_dijkstra_ignores_invalid_step_costs() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
-        let start = CubeCoord::from_axial(0, 0);
+        let map = rect_map(5, 5);
+        let start = axial(0, 0);
 
         let distances = dijkstra(
             &map,
             start,
             |coord| {
-                if coord == CubeCoord::from_axial(1, 0) {
+                if coord == axial(1, 0) {
                     -1.0
                 } else {
                     1.0
@@ -785,22 +808,14 @@ mod tests {
             2.0,
         );
 
-        assert!(distances.get(start).is_some());
-        assert!(distances.get(CubeCoord::from_axial(1, 0)).is_none());
+    assert_distance_present(&distances, start, 0.0);
+    assert!(distances.get(axial(1, 0)).is_none());
     }
 
     #[test]
     fn test_dijkstra_nan_max_cost_returns_empty() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
-        let start = CubeCoord::from_axial(0, 0);
+        let map = rect_map(5, 5);
+        let start = axial(0, 0);
 
         let distances = dijkstra(&map, start, |_| 1.0, f32::NAN);
         assert!(distances.is_empty());
@@ -810,17 +825,9 @@ mod tests {
 
     #[test]
     fn test_line_of_sight() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
-        let from = CubeCoord::from_axial(0, 0);
-        let to = CubeCoord::from_axial(3, 0);
+        let map = rect_map(5, 5);
+        let from = axial(0, 0);
+        let to = axial(3, 0);
 
         let los = has_line_of_sight(&map, from, to, |_| false);
         assert!(los); // No blocked tiles
@@ -828,18 +835,10 @@ mod tests {
 
     #[test]
     fn test_line_of_sight_blocked() {
-        let mut map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| false,
-        );
-        let from = CubeCoord::from_axial(0, 0);
-        let blocked = CubeCoord::from_axial(1, 0);
-        let to = CubeCoord::from_axial(3, 0);
+        let mut map = rect_bool_map(5, 5, false);
+        let from = axial(0, 0);
+        let blocked = axial(1, 0);
+        let to = axial(3, 0);
 
         map.insert(blocked, true);
 
@@ -851,25 +850,28 @@ mod tests {
 
     #[test]
     fn test_smooth_path() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 10,
-                height: 10,
-                wrapping: None,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
+        let map = rect_map(10, 10);
         let coords = vec![
-            CubeCoord::from_axial(0, 0),
-            CubeCoord::from_axial(1, 0),
-            CubeCoord::from_axial(2, 0),
-            CubeCoord::from_axial(3, 0),
+            axial(0, 0),
+            axial(1, 0),
+            axial(2, 0),
+            axial(3, 0),
         ];
         let path = Path::new(coords, 4.0);
 
         let smoothed = smooth_path(&path, &map, |_| false);
         // Path through open space should reduce to start and end
         assert_eq!(smoothed.coords.len(), 2);
+    }
+
+    #[test]
+    fn visible_tiles_include_origin() {
+        let map = rect_bool_map(7, 7, false);
+
+        let origin = axial(3, 3);
+        let visible = visible_tiles(&map, origin, 2, |coord| {
+            map.get(coord).copied().unwrap_or(false)
+        });
+        assert!(visible.contains(&origin));
     }
 }
