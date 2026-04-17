@@ -1,5 +1,3 @@
-use std::collections::{HashMap, HashSet};
-
 use crate::CubeCoord;
 
 /// Helper function that iterates over all cube coordinates within a given radius from a center.
@@ -102,17 +100,100 @@ pub fn spiral(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
     results
 }
 
-/// A generic hex map that stores tiles of type T at cube coordinates.
-/// Coordinates are managed internally; the map supports arbitrary payloads.
+#[derive(Clone, Debug)]
+struct BitMask {
+    words: Vec<u64>,
+}
+
+impl BitMask {
+    fn new_empty(bits: usize) -> Self {
+        let words_len = bits.div_ceil(64);
+        Self {
+            words: vec![0; words_len],
+        }
+    }
+
+    fn new_filled(bits: usize) -> Self {
+        if bits == 0 {
+            return Self { words: Vec::new() };
+        }
+
+        let words_len = bits.div_ceil(64);
+        let mut words = vec![u64::MAX; words_len];
+        let used_bits = bits % 64;
+        if used_bits != 0 {
+            let tail_mask = (1u64 << used_bits) - 1;
+            if let Some(last) = words.last_mut() {
+                *last = tail_mask;
+            }
+        }
+
+        Self { words }
+    }
+
+    fn set(&mut self, bit: usize) {
+        let word = bit / 64;
+        let offset = bit % 64;
+        if let Some(w) = self.words.get_mut(word) {
+            *w |= 1u64 << offset;
+        }
+    }
+
+    fn get(&self, bit: usize) -> bool {
+        let word = bit / 64;
+        let offset = bit % 64;
+        self.words
+            .get(word)
+            .map_or(false, |w| (w & (1u64 << offset)) != 0)
+    }
+
+    fn count_ones(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+}
+
+/// Wrapping mode for rectangular hex maps.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum WrappingMode {
+    /// Wraps on the q-axis (horizontal); r-axis (vertical) is bounded.
+    Cylindrical,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ShapeKind {
+    Rectangular { wrapping: Option<WrappingMode> },
+    Radius { radius: i32 },
+}
+
+/// A generic dense hex map that stores tiles in a contiguous vector.
+///
+/// All map shapes share the same storage format:
+/// - fixed rectangular bounds in axial space
+/// - contiguous payload storage
+/// - occupancy mask for active cells inside the current shape
 pub struct HexMap<T> {
-    tiles: HashMap<CubeCoord, T>,
+    origin_q: i32,
+    origin_r: i32,
+    width: i32,
+    height: i32,
+    shape: ShapeKind,
+    occupancy: BitMask,
+    active_len: usize,
+    data: Vec<T>,
 }
 
 impl<T> HexMap<T> {
-    /// Creates a new empty hex map.
+    /// Creates an empty map with no active cells.
     pub fn new() -> Self {
         Self {
-            tiles: HashMap::new(),
+            origin_q: 0,
+            origin_r: 0,
+            width: 0,
+            height: 0,
+            shape: ShapeKind::Rectangular { wrapping: None },
+            occupancy: BitMask::new_empty(0),
+            active_len: 0,
+            data: Vec::new(),
         }
     }
 
@@ -125,16 +206,55 @@ impl<T> HexMap<T> {
     where
         F: FnMut(CubeCoord) -> T,
     {
-        let mut map = Self::new();
+        Self::new_rectangular_with_wrapping(width, height, None, &mut init_fn)
+    }
+
+    /// Creates a rectangular map with cylindrical wrapping.
+    pub fn new_wrapping_rectangular<F>(
+        width: i32,
+        height: i32,
+        wrapping: WrappingMode,
+        mut init_fn: F,
+    ) -> Self
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        Self::new_rectangular_with_wrapping(width, height, Some(wrapping), &mut init_fn)
+    }
+
+    fn new_rectangular_with_wrapping<F>(
+        width: i32,
+        height: i32,
+        wrapping: Option<WrappingMode>,
+        init_fn: &mut F,
+    ) -> Self
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        if width <= 0 || height <= 0 {
+            return Self::new();
+        }
+
+        let capacity = (width * height) as usize;
+        let mut data = Vec::with_capacity(capacity);
 
         for r in 0..height {
             for q in 0..width {
                 let coord = CubeCoord::from_axial(q, r);
-                map.tiles.insert(coord, init_fn(coord));
+                data.push(init_fn(coord));
             }
         }
 
-        map
+        Self {
+            origin_q: 0,
+            origin_r: 0,
+            width,
+            height,
+            shape: ShapeKind::Rectangular { wrapping },
+            occupancy: BitMask::new_filled(capacity),
+            active_len: capacity,
+            data,
+        }
     }
 
     /// Creates a hex map with all tiles within a given radius from the origin.
@@ -149,121 +269,279 @@ impl<T> HexMap<T> {
             return Self::new();
         }
 
-        let mut map = Self::new();
-        for_each_coord_in_radius(CubeCoord::new(0, 0, 0), radius, |coord| {
-            map.tiles.insert(coord, init_fn(coord));
-        });
+        let width = 2 * radius + 1;
+        let height = 2 * radius + 1;
+        let origin_q = -radius;
+        let origin_r = -radius;
+        let capacity = (width * height) as usize;
 
-        map
+        let mut data = Vec::with_capacity(capacity);
+        let mut occupancy = BitMask::new_empty(capacity);
+
+        for r in 0..height {
+            for q in 0..width {
+                let world_q = origin_q + q;
+                let world_r = origin_r + r;
+                let coord = CubeCoord::from_axial(world_q, world_r);
+                let idx = (r * width + q) as usize;
+                if coord.distance(CubeCoord::new(0, 0, 0)) <= radius {
+                    occupancy.set(idx);
+                }
+                data.push(init_fn(coord));
+            }
+        }
+
+        let active_len = occupancy.count_ones();
+
+        Self {
+            origin_q,
+            origin_r,
+            width,
+            height,
+            shape: ShapeKind::Radius { radius },
+            occupancy,
+            active_len,
+            data,
+        }
+    }
+
+    fn wrap_q(width: i32, q: i32) -> i32 {
+        q.rem_euclid(width)
+    }
+
+    fn index_for_coord(&self, coord: CubeCoord) -> Option<usize> {
+        if self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+
+        let local_r = coord.r - self.origin_r;
+        if local_r < 0 || local_r >= self.height {
+            return None;
+        }
+
+        let mut local_q = coord.q - self.origin_q;
+        if let ShapeKind::Rectangular {
+            wrapping: Some(WrappingMode::Cylindrical),
+        } = self.shape
+        {
+            local_q = Self::wrap_q(self.width, local_q);
+        }
+
+        if local_q < 0 || local_q >= self.width {
+            return None;
+        }
+
+        let idx = (local_r * self.width + local_q) as usize;
+        if self.occupancy.get(idx) {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn coord_for_index(&self, idx: usize) -> CubeCoord {
+        let q = (idx as i32) % self.width;
+        let r = (idx as i32) / self.width;
+        CubeCoord::from_axial(self.origin_q + q, self.origin_r + r)
+    }
+
+    pub(crate) fn storage_len(&self) -> usize {
+        self.data.len()
+    }
+
+    pub(crate) fn storage_index(&self, coord: CubeCoord) -> Option<usize> {
+        self.index_for_coord(coord)
+    }
+
+    pub(crate) fn coord_for_storage_index(&self, idx: usize) -> Option<CubeCoord> {
+        if idx < self.data.len() && self.occupancy.get(idx) {
+            Some(self.coord_for_index(idx))
+        } else {
+            None
+        }
     }
 
     /// Inserts a tile at the given coordinate.
+    /// Does nothing if the coordinate is outside the map shape.
     pub fn insert(&mut self, coord: CubeCoord, value: T) {
-        self.tiles.insert(coord, value);
+        if let Some(idx) = self.index_for_coord(coord) {
+            self.data[idx] = value;
+        }
     }
 
     /// Retrieves a reference to the tile at the given coordinate.
     pub fn get(&self, coord: CubeCoord) -> Option<&T> {
-        self.tiles.get(&coord)
+        self.index_for_coord(coord).map(|idx| &self.data[idx])
     }
 
     /// Retrieves a mutable reference to the tile at the given coordinate.
     pub fn get_mut(&mut self, coord: CubeCoord) -> Option<&mut T> {
-        self.tiles.get_mut(&coord)
+        self.index_for_coord(coord).map(|idx| &mut self.data[idx])
     }
 
-    /// Checks if a coordinate exists in the map.
+    /// Checks if a coordinate exists in the map shape.
     pub fn contains(&self, coord: CubeCoord) -> bool {
-        self.tiles.contains_key(&coord)
+        self.index_for_coord(coord).is_some()
     }
 
     /// Returns an iterator of valid neighbors (that exist in the map) for a given coordinate.
-    ///
-    /// Neighbors are derived from the coordinate's 6 primary neighbors, filtered to include
-    /// only those that exist in this map.
     pub fn valid_neighbors(&self, coord: CubeCoord) -> impl Iterator<Item = CubeCoord> + '_ {
-        coord.neighbors().into_iter().filter(move |&neighbor| {
-            self.contains(neighbor)
+        coord.neighbors()
+            .into_iter()
+            .filter(move |&neighbor| self.contains(neighbor))
+    }
+
+    /// Returns the map dimensions of the internal bounds rectangle.
+    pub fn dimensions(&self) -> (i32, i32) {
+        (self.width, self.height)
+    }
+
+    /// Returns the number of active tiles in the map shape.
+    pub fn len(&self) -> usize {
+        self.active_len
+    }
+
+    /// Returns true if the map has no active tiles.
+    pub fn is_empty(&self) -> bool {
+        self.active_len == 0
+    }
+
+    /// Returns the wrapping mode if this is a wrapped rectangular map.
+    pub fn wrapping_mode(&self) -> Option<WrappingMode> {
+        match self.shape {
+            ShapeKind::Rectangular { wrapping } => wrapping,
+            ShapeKind::Radius { .. } => None,
+        }
+    }
+
+    /// Returns the radius if this is a radius-shaped map.
+    pub fn radius(&self) -> Option<i32> {
+        match self.shape {
+            ShapeKind::Radius { radius } => Some(radius),
+            ShapeKind::Rectangular { .. } => None,
+        }
+    }
+
+    /// Returns an iterator over active tiles.
+    pub fn iter(&self) -> impl Iterator<Item = (CubeCoord, &T)> {
+        let width = self.width;
+        let origin_q = self.origin_q;
+        let origin_r = self.origin_r;
+        let occupancy = self.occupancy.clone();
+
+        self.data.iter().enumerate().filter_map(move |(idx, value)| {
+            if occupancy.get(idx) {
+                let q = (idx as i32) % width;
+                let r = (idx as i32) / width;
+                Some((CubeCoord::from_axial(origin_q + q, origin_r + r), value))
+            } else {
+                None
+            }
         })
     }
 
-    /// Returns the number of tiles in the map.
-    pub fn len(&self) -> usize {
-        self.tiles.len()
-    }
-
-    /// Returns true if the map is empty.
-    pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
-    /// Returns an iterator over all tiles.
-    pub fn iter(&self) -> impl Iterator<Item = (CubeCoord, &T)> {
-        self.tiles.iter().map(|(&coord, value)| (coord, value))
-    }
-
-    /// Returns a mutable iterator over all tiles.
+    /// Returns a mutable iterator over active tiles.
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (CubeCoord, &mut T)> {
-        self.tiles.iter_mut().map(|(&coord, value)| (coord, value))
+        let width = self.width;
+        let origin_q = self.origin_q;
+        let origin_r = self.origin_r;
+        let occupancy = self.occupancy.clone();
+
+        self.data.iter_mut().enumerate().filter_map(move |(idx, value)| {
+            if occupancy.get(idx) {
+                let q = (idx as i32) % width;
+                let r = (idx as i32) / width;
+                Some((CubeCoord::from_axial(origin_q + q, origin_r + r), value))
+            } else {
+                None
+            }
+        })
     }
 
-    /// Returns an iterator over mutable references to all tile values.
+    /// Returns an iterator over mutable references to active tile values.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.tiles.values_mut()
+        let occupancy = self.occupancy.clone();
+        self.data
+            .iter_mut()
+            .enumerate()
+            .filter_map(move |(idx, value)| occupancy.get(idx).then_some(value))
     }
 
-    /// Consumes the map and returns an iterator over all (coordinate, tile) pairs.
+    /// Consumes the map and returns an iterator over active (coordinate, tile) pairs.
     pub fn into_iter(self) -> impl Iterator<Item = (CubeCoord, T)> {
-        self.tiles.into_iter()
+        let width = self.width;
+        let origin_q = self.origin_q;
+        let origin_r = self.origin_r;
+        let occupancy = self.occupancy;
+
+        self.data.into_iter().enumerate().filter_map(move |(idx, value)| {
+            if occupancy.get(idx) {
+                let q = (idx as i32) % width;
+                let r = (idx as i32) / width;
+                Some((CubeCoord::from_axial(origin_q + q, origin_r + r), value))
+            } else {
+                None
+            }
+        })
     }
 
-    /// Applies a function to every tile in the map.
+    /// Applies a function to every active tile in the map.
     pub fn apply<F>(&mut self, mut f: F)
     where
         F: FnMut(&mut T),
     {
-        for tile in self.tiles.values_mut() {
+        for tile in self.values_mut() {
             f(tile);
         }
     }
 
-    /// Transforms tiles by applying a filter-map function, returning a new map.
+    /// Transforms tiles by applying a filter-map function, returning a dense result list.
     /// Only tiles where the function returns `Some(value)` are included in the result.
-    pub fn filter_map<U, F>(&self, f: F) -> HashMap<CubeCoord, U>
+    pub fn filter_map<U, F>(&self, f: F) -> Vec<(CubeCoord, U)>
     where
         F: Fn(CubeCoord, &T) -> Option<U>,
     {
-        self.tiles
-            .iter()
-            .filter_map(|(&coord, value)| f(coord, value).map(|v| (coord, v)))
+        self.iter()
+            .filter_map(|(coord, value)| f(coord, value).map(|v| (coord, v)))
             .collect()
+    }
+
+    /// Returns the raw backing slice for the bounded rectangle.
+    pub fn as_slice(&self) -> &[T] {
+        &self.data
+    }
+
+    /// Returns the mutable raw backing slice for the bounded rectangle.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
     }
 
     /// Breadth-first flood fill from `start` with at most `movement` steps.
     ///
     /// Returns all coordinates reachable from `start` within the given movement budget,
-    /// including `start` itself. Coordinates are only included if they exist in this map
-    /// (checked via `contains()`) and are not blocked by the provided function.
-    ///
-    /// If `movement` is 0, only `start` is returned (if not blocked).
-    /// If `movement` is negative, an empty set is returned.
-    /// If no neighbors pass the criteria, the flood fill terminates early.
-    ///
-    /// # Arguments
-    /// * `start` - The starting coordinate; must exist in the map or it won't be included
-    /// * `movement` - Maximum number of steps to explore (0 returns {start}, negative returns {})
-    /// * `blocked` - Function that returns true if a coordinate blocks pathfinding
-    ///
-    /// # Returns
-    /// A set of visited coordinates (including start if not blocked).
+    /// including `start` itself.
     pub fn reachable(
         &self,
         start: CubeCoord,
         movement: i32,
         blocked: impl Fn(CubeCoord) -> bool,
-    ) -> HashSet<CubeCoord> {
-        let mut visited: HashSet<CubeCoord> = HashSet::new();
-        visited.insert(start);
+    ) -> Vec<CubeCoord> {
+        if movement < 0 {
+            return Vec::new();
+        }
+
+        let mut reachable = vec![start];
+
+        let Some(start_idx) = self.storage_index(start) else {
+            return reachable;
+        };
+
+        if blocked(start) {
+            return reachable;
+        }
+
+        let mut visited = vec![false; self.storage_len()];
+        visited[start_idx] = true;
 
         let mut frontier = vec![start];
 
@@ -271,8 +549,13 @@ impl<T> HexMap<T> {
             let mut next_frontier = Vec::new();
             for hex in &frontier {
                 for neighbor in self.valid_neighbors(*hex) {
-                    if !visited.contains(&neighbor) && !blocked(neighbor) {
-                        visited.insert(neighbor);
+                    let Some(neighbor_idx) = self.storage_index(neighbor) else {
+                        continue;
+                    };
+
+                    if !visited[neighbor_idx] && !blocked(neighbor) {
+                        visited[neighbor_idx] = true;
+                        reachable.push(neighbor);
                         next_frontier.push(neighbor);
                     }
                 }
@@ -283,198 +566,106 @@ impl<T> HexMap<T> {
             }
         }
 
-        visited
+        reachable
     }
 }
 
-/// Wrapping mode for rectangular hex maps.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum WrappingMode {
-    /// Wraps on the q-axis (horizontal); r-axis (vertical) is bounded.
-    Cylindrical,
-}
-
-/// A memory-efficient rectangular hex map stored as a contiguous Vec.
-/// Supports cylindrical wrapping on the q-axis.
+/// Compatibility wrapper for wrapped rectangular maps.
 ///
-/// The map stores tiles for coordinates with q in [0, width) and r in [0, height).
-/// When wrapping is enabled, accessing q >= width or q < 0 wraps to [0, width).
+/// This is now a thin facade over the same dense `HexMap` storage format.
 pub struct WrappingRectangularMap<T> {
-    width: i32,
-    height: i32,
-    wrapping: WrappingMode,
-    data: Vec<T>,
+    inner: HexMap<T>,
 }
 
 impl<T> WrappingRectangularMap<T> {
     /// Creates a new rectangular hex map with the given dimensions and wrapping mode.
-    /// Each tile is initialized using the provided closure.
     pub fn new_rectangular<F>(
         width: i32,
         height: i32,
         wrapping: WrappingMode,
-        mut init_fn: F,
+        init_fn: F,
     ) -> Self
     where
         F: FnMut(CubeCoord) -> T,
     {
-        debug_assert!(width > 0 && height > 0, "map dimensions must be positive");
-
-        let capacity = (width * height) as usize;
-        let mut data = Vec::with_capacity(capacity);
-
-        for r in 0..height {
-            for q in 0..width {
-                let coord = CubeCoord::from_axial(q, r);
-                data.push(init_fn(coord));
-            }
-        }
-
         Self {
-            width,
-            height,
-            wrapping,
-            data,
+            inner: HexMap::new_wrapping_rectangular(width, height, wrapping, init_fn),
         }
-    }
-
-    /// Normalizes a coordinate according to the wrapping mode and map bounds.
-    /// Returns `None` if the coordinate is out of bounds (considering wrapping).
-    ///
-    /// This method applies the map's wrapping mode (if any) to the q-coordinate and
-    /// checks the r-coordinate against height bounds. The wrapping mode determines
-    /// whether the q-axis wraps around (cylindrical) or is hard-bounded.
-    ///
-    /// # Returns
-    /// - `Some((q, r))` if the coordinate is valid after normalization
-    /// - `None` if the coordinate is out of bounds (r outside [0, height))
-    fn normalize(&self, coord: CubeCoord) -> Option<(i32, i32)> {
-        let r = coord.r;
-
-        // Check r bounds (always finite, never wraps)
-        if r < 0 || r >= self.height {
-            return None;
-        }
-
-        // Apply wrapping to q
-        let q = match self.wrapping {
-            WrappingMode::Cylindrical => coord.wrap_cylindrical(self.width).q,
-        };
-
-        Some((q, r))
-    }
-
-    /// Calculates the linear index into the data vector for a given (q, r).
-    ///
-    /// Assumes (q, r) have already been normalized and are within valid bounds:
-    /// - 0 <= q < width
-    /// - 0 <= r < height
-    ///
-    /// # Implementation Note
-    /// The formula `r * self.width + q` theoretically could overflow for very large maps
-    /// (width * height > i32::MAX), but this is not a practical concern for typical use
-    /// cases. Maps with dimensions up to ~46,000² are safe. If handling maps larger than
-    /// this is required, consider using u64 intermediate values.
-    fn index(&self, q: i32, r: i32) -> usize {
-        (r * self.width + q) as usize
     }
 
     /// Retrieves a reference to the tile at the given coordinate.
-    /// Returns `None` if the coordinate is out of bounds.
     pub fn get(&self, coord: CubeCoord) -> Option<&T> {
-        self.normalize(coord)
-            .map(|(q, r)| &self.data[self.index(q, r)])
+        self.inner.get(coord)
     }
 
     /// Retrieves a mutable reference to the tile at the given coordinate.
-    /// Returns `None` if the coordinate is out of bounds.
     pub fn get_mut(&mut self, coord: CubeCoord) -> Option<&mut T> {
-        self.normalize(coord)
-            .map(|(q, r)| {
-                let idx = self.index(q, r);
-                &mut self.data[idx]
-            })
+        self.inner.get_mut(coord)
     }
 
     /// Inserts a tile at the given coordinate.
-    /// Does nothing if the coordinate is out of bounds.
     pub fn insert(&mut self, coord: CubeCoord, value: T) {
-        if let Some((q, r)) = self.normalize(coord) {
-            let idx = self.index(q, r);
-            self.data[idx] = value;
-        }
+        self.inner.insert(coord, value);
     }
 
     /// Checks if a coordinate exists in the map.
     pub fn contains(&self, coord: CubeCoord) -> bool {
-        self.normalize(coord).is_some()
+        self.inner.contains(coord)
     }
 
-    /// Returns the width and height of the map.
+    /// Returns the width and height of the map bounds.
     pub fn dimensions(&self) -> (i32, i32) {
-        (self.width, self.height)
+        self.inner.dimensions()
     }
 
-    /// Returns the number of tiles in the map.
+    /// Returns the number of active tiles in the map.
     pub fn len(&self) -> usize {
-        self.data.len()
+        self.inner.len()
     }
 
     /// Returns true if the map is empty.
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
+        self.inner.is_empty()
     }
 
     /// Returns the wrapping mode.
     pub fn wrapping_mode(&self) -> WrappingMode {
-        self.wrapping
+        self.inner.wrapping_mode().unwrap_or(WrappingMode::Cylindrical)
     }
 
-    /// Returns an iterator over all tiles as (normalized coordinate, tile reference).
+    /// Returns an iterator over all active tiles as (coordinate, tile reference).
     pub fn iter(&self) -> impl Iterator<Item = (CubeCoord, &T)> {
-        self.data.iter().enumerate().map(move |(idx, tile)| {
-            let r = (idx as i32) / self.width;
-            let q = (idx as i32) % self.width;
-            (CubeCoord::from_axial(q, r), tile)
-        })
+        self.inner.iter()
     }
 
-    /// Returns a mutable iterator over all tiles as (normalized coordinate, tile reference).
+    /// Returns a mutable iterator over all active tiles as (coordinate, tile reference).
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (CubeCoord, &mut T)> {
-        let width = self.width;
-        self.data.iter_mut().enumerate().map(move |(idx, tile)| {
-            let r = (idx as i32) / width;
-            let q = (idx as i32) % width;
-            (CubeCoord::from_axial(q, r), tile)
-        })
+        self.inner.iter_mut()
     }
 
-    /// Returns an iterator over mutable references to all tile values.
+    /// Returns an iterator over mutable references to all active tile values.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.data.iter_mut()
+        self.inner.values_mut()
     }
 
-    /// Applies a function to every tile in the map.
-    pub fn apply<F>(&mut self, mut f: F)
+    /// Applies a function to every active tile in the map.
+    pub fn apply<F>(&mut self, f: F)
     where
         F: FnMut(&mut T),
     {
-        for tile in &mut self.data {
-            f(tile);
-        }
+        self.inner.apply(f);
     }
 
     /// Returns a reference to the underlying data vector.
     pub fn as_slice(&self) -> &[T] {
-        &self.data
+        self.inner.as_slice()
     }
 
     /// Returns a mutable reference to the underlying data vector.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.data
+        self.inner.as_mut_slice()
     }
 }
-
 
 impl<T> Default for HexMap<T> {
     fn default() -> Self {
@@ -484,10 +675,8 @@ impl<T> Default for HexMap<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::{
-        coords_in_range, ring, spiral, HexMap, WrappingMode, WrappingRectangularMap,
+        HexMap, WrappingMode, WrappingRectangularMap, coords_in_range, ring, spiral,
     };
     use crate::CubeCoord;
 
@@ -522,7 +711,7 @@ mod tests {
 
     #[test]
     fn insert_and_get_tiles() {
-        let mut map = HexMap::new();
+        let mut map = HexMap::new_rectangular(8, 8, |_| "initial");
         let coord = CubeCoord::from_axial(5, 3);
 
         map.insert(coord, "terrain");
@@ -689,8 +878,10 @@ mod tests {
     fn spiral_no_duplicates() {
         let center = CubeCoord::new(0, 0, 0);
         let s = spiral(center, 3);
-        let set: HashSet<CubeCoord> = s.iter().copied().collect();
-        assert_eq!(set.len(), s.len());
+        let mut sorted = s.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), s.len());
     }
 
     #[test]
@@ -795,12 +986,10 @@ mod tests {
 
     #[test]
     fn wrapping_rect_map_basic_access() {
-        let mut map = WrappingRectangularMap::new_rectangular(
-            3,
-            3,
-            WrappingMode::Cylindrical,
-            |coord| coord.q + coord.r,
-        );
+        let mut map =
+            WrappingRectangularMap::new_rectangular(3, 3, WrappingMode::Cylindrical, |coord| {
+                coord.q + coord.r
+            });
 
         let coord = CubeCoord::from_axial(1, 1);
         assert_eq!(map.get(coord), Some(&2));
@@ -811,12 +1000,10 @@ mod tests {
 
     #[test]
     fn wrapping_rect_map_wrapping_horizontal() {
-        let map = WrappingRectangularMap::new_rectangular(
-            5,
-            3,
-            WrappingMode::Cylindrical,
-            |coord| coord.q * 1000 + coord.r,
-        );
+        let map =
+            WrappingRectangularMap::new_rectangular(5, 3, WrappingMode::Cylindrical, |coord| {
+                coord.q * 1000 + coord.r
+            });
 
         assert!(map.contains(CubeCoord::from_axial(0, 1)));
 
@@ -836,12 +1023,10 @@ mod tests {
 
     #[test]
     fn wrapping_rect_map_negative_wrap() {
-        let map = WrappingRectangularMap::new_rectangular(
-            5,
-            3,
-            WrappingMode::Cylindrical,
-            |coord| coord.q * 10 + coord.r,
-        );
+        let map =
+            WrappingRectangularMap::new_rectangular(5, 3, WrappingMode::Cylindrical, |coord| {
+                coord.q * 10 + coord.r
+            });
 
         let neg = CubeCoord::from_axial(-1, 0);
         let pos = CubeCoord::from_axial(4, 0);
@@ -851,12 +1036,10 @@ mod tests {
 
     #[test]
     fn wrapping_rect_map_iter() {
-        let map = WrappingRectangularMap::new_rectangular(
-            3,
-            2,
-            WrappingMode::Cylindrical,
-            |coord| coord.q + coord.r,
-        );
+        let map =
+            WrappingRectangularMap::new_rectangular(3, 2, WrappingMode::Cylindrical, |coord| {
+                coord.q + coord.r
+            });
 
         let count = map.iter().count();
         assert_eq!(count, 6);

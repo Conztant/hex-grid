@@ -4,7 +4,7 @@ pub mod pathfinding;
 
 pub use cube_coord::{CubeCoord, DIAGONAL_DIRECTIONS, DIRECTIONS};
 pub use hex_map::{HexMap, WrappingRectangularMap, WrappingMode, coords_in_range, ring, spiral};
-pub use pathfinding::{astar, dijkstra, has_line_of_sight, smooth_path, Path};
+pub use pathfinding::{astar, dijkstra, has_line_of_sight, smooth_path, DistanceMap, Path};
 
 #[cfg(test)]
 mod tests {

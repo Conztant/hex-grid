@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
+use std::ops::Index;
 
 use crate::{CubeCoord, HexMap};
 
@@ -10,6 +11,56 @@ pub struct Path {
     pub coords: Vec<CubeCoord>,
     /// The cumulative cost of the path.
     pub cost: f32,
+}
+
+/// Dense distance results keyed by coordinate through binary search.
+#[derive(Clone, Debug, Default)]
+pub struct DistanceMap {
+    entries: Vec<(CubeCoord, (f32, Option<CubeCoord>))>,
+}
+
+impl DistanceMap {
+    pub fn new(mut entries: Vec<(CubeCoord, (f32, Option<CubeCoord>))>) -> Self {
+        entries.sort_by_key(|(coord, _)| *coord);
+        Self { entries }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, coord: CubeCoord) -> Option<&(f32, Option<CubeCoord>)> {
+        self.entries
+            .binary_search_by_key(&coord, |(entry_coord, _)| *entry_coord)
+            .ok()
+            .map(|idx| &self.entries[idx].1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(CubeCoord, (f32, Option<CubeCoord>))> {
+        self.entries.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a DistanceMap {
+    type Item = &'a (CubeCoord, (f32, Option<CubeCoord>));
+    type IntoIter = std::slice::Iter<'a, (CubeCoord, (f32, Option<CubeCoord>))>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+impl Index<&CubeCoord> for DistanceMap {
+    type Output = (f32, Option<CubeCoord>);
+
+    fn index(&self, index: &CubeCoord) -> &Self::Output {
+        self.get(*index)
+            .unwrap_or_else(|| panic!("coordinate {:?} not found in DistanceMap", index))
+    }
 }
 
 impl Path {
@@ -86,6 +137,8 @@ impl Path {
 struct AStarNode {
     /// The hex coordinate this node represents.
     coord: CubeCoord,
+    /// Dense storage index for the coordinate.
+    idx: usize,
     /// The actual cost traveled from the start coordinate.
     g_cost: f32,
     /// The estimated total cost: g_cost + heuristic(coord, goal).
@@ -145,14 +198,23 @@ impl PartialOrd for AStarNode {
 /// Does not panic, but if the map is incomplete (doesn't trace back to start),
 /// the returned path will be shorter than expected.
 fn reconstruct_path(
-    came_from: &HashMap<CubeCoord, CubeCoord>,
-    goal: CubeCoord,
+    map: &HexMap<impl Sized>,
+    came_from: &[Option<usize>],
+    goal_idx: usize,
 ) -> Vec<CubeCoord> {
-    let mut path = vec![goal];
-    let mut node = goal;
-    while let Some(&prev) = came_from.get(&node) {
-        path.push(prev);
-        node = prev;
+    let mut path = Vec::new();
+    let mut node_idx = goal_idx;
+    loop {
+        let coord = map
+            .coord_for_storage_index(node_idx)
+            .expect("active coordinate expected during path reconstruction");
+        path.push(coord);
+
+        if let Some(prev_idx) = came_from[node_idx] {
+            node_idx = prev_idx;
+        } else {
+            break;
+        }
     }
     path.reverse();
     path
@@ -191,40 +253,51 @@ where
     F: Fn(CubeCoord) -> f32,
     H: Fn(CubeCoord) -> f32,
 {
-    if !map.contains(start) || !map.contains(goal) {
+    let Some(start_idx) = map.storage_index(start) else {
         return None;
-    }
+    };
+    let Some(goal_idx) = map.storage_index(goal) else {
+        return None;
+    };
+
+    let storage_len = map.storage_len();
 
     let mut open_set = BinaryHeap::new();
-    let mut closed_set = HashSet::new();
-    let mut came_from: HashMap<CubeCoord, CubeCoord> = HashMap::new();
-    let mut g_costs: HashMap<CubeCoord, f32> = HashMap::new();
+    let mut closed_set = vec![false; storage_len];
+    let mut came_from = vec![None; storage_len];
+    let mut g_costs = vec![f32::INFINITY; storage_len];
 
     open_set.push(AStarNode {
         coord: start,
+        idx: start_idx,
         g_cost: 0.0,
         f_cost: heuristic_fn(start),
     });
-    g_costs.insert(start, 0.0);
+    g_costs[start_idx] = 0.0;
 
     while let Some(AStarNode {
         coord: current,
+        idx: current_idx,
         g_cost,
         ..
     }) = open_set.pop()
     {
-        if current == goal {
-            return Some(Path::new(reconstruct_path(&came_from, goal), g_cost));
+        if current_idx == goal_idx {
+            return Some(Path::new(reconstruct_path(map, &came_from, goal_idx), g_cost));
         }
 
-        if closed_set.contains(&current) {
+        if closed_set[current_idx] {
             continue;
         }
 
-        closed_set.insert(current);
+        closed_set[current_idx] = true;
 
         for neighbor in map.valid_neighbors(current) {
-            if closed_set.contains(&neighbor) {
+            let Some(neighbor_idx) = map.storage_index(neighbor) else {
+                continue;
+            };
+
+            if closed_set[neighbor_idx] {
                 continue;
             }
 
@@ -235,18 +308,16 @@ where
 
             let tentative_g = g_cost + neighbor_cost;
 
-            if g_costs
-                .get(&neighbor)
-                .map_or(false, |&neighbor_g| tentative_g >= neighbor_g)
-            {
+            if tentative_g >= g_costs[neighbor_idx] {
                 continue;
             }
 
-            came_from.insert(neighbor, current);
-            g_costs.insert(neighbor, tentative_g);
+            came_from[neighbor_idx] = Some(current_idx);
+            g_costs[neighbor_idx] = tentative_g;
 
             open_set.push(AStarNode {
                 coord: neighbor,
+                idx: neighbor_idx,
                 g_cost: tentative_g,
                 f_cost: tentative_g + heuristic_fn(neighbor),
             });
@@ -265,35 +336,38 @@ where
 /// * `max_cost` - Maximum cumulative cost to explore (stops if exceeded)
 ///
 /// # Returns
-/// A HashMap where keys are reachable coordinates and values are (distance, previous_coord) tuples.
+/// A dense distance map where keys are coordinates and values are
+/// `(distance, previous_coord)` tuples.
 /// The previous coordinate can be used to reconstruct the shortest path.
 pub fn dijkstra<T, F>(
     map: &HexMap<T>,
     start: CubeCoord,
     cost_fn: F,
     max_cost: f32,
-) -> HashMap<CubeCoord, (f32, Option<CubeCoord>)>
+) -> DistanceMap
 where
     F: Fn(CubeCoord) -> f32,
 {
-    if !map.contains(start) {
-        return HashMap::new();
-    }
+    let Some(start_idx) = map.storage_index(start) else {
+        return DistanceMap::default();
+    };
 
-    let mut distances: HashMap<CubeCoord, f32> = HashMap::new();
-    let mut predecessors: HashMap<CubeCoord, Option<CubeCoord>> = HashMap::new();
+    let storage_len = map.storage_len();
+    let mut distances = vec![f32::INFINITY; storage_len];
+    let mut predecessors = vec![None; storage_len];
     let mut unvisited = BinaryHeap::new();
 
-    distances.insert(start, 0.0);
-    predecessors.insert(start, None);
+    distances[start_idx] = 0.0;
     unvisited.push(std::cmp::Reverse(AStarNode {
         coord: start,
+        idx: start_idx,
         g_cost: 0.0,
         f_cost: 0.0,
     }));
 
     while let Some(std::cmp::Reverse(AStarNode {
         coord: current,
+        idx: current_idx,
         g_cost,
         ..
     })) = unvisited.pop()
@@ -302,13 +376,15 @@ where
             break;
         }
 
-        if let Some(&current_dist) = distances.get(&current) {
-            if g_cost > current_dist {
-                continue; // Already processed with better cost
-            }
+        if g_cost > distances[current_idx] {
+            continue; // Already processed with better cost
         }
 
         for neighbor in map.valid_neighbors(current) {
+            let Some(neighbor_idx) = map.storage_index(neighbor) else {
+                continue;
+            };
+
             let neighbor_cost = cost_fn(neighbor);
             if neighbor_cost.is_infinite() {
                 continue; // Impassable
@@ -320,14 +396,12 @@ where
                 continue;
             }
 
-            if distances
-                .get(&neighbor)
-                .map_or(true, |&known_dist| new_dist < known_dist)
-            {
-                distances.insert(neighbor, new_dist);
-                predecessors.insert(neighbor, Some(current));
+            if new_dist < distances[neighbor_idx] {
+                distances[neighbor_idx] = new_dist;
+                predecessors[neighbor_idx] = Some(current_idx);
                 unvisited.push(std::cmp::Reverse(AStarNode {
                     coord: neighbor,
+                    idx: neighbor_idx,
                     g_cost: new_dist,
                     f_cost: new_dist,
                 }));
@@ -335,14 +409,20 @@ where
         }
     }
 
-    // Convert to result format
-    distances
-        .into_iter()
-        .map(|(coord, dist)| {
-            let pred = predecessors.get(&coord).cloned().flatten();
-            (coord, (dist, pred))
-        })
-        .collect()
+    let mut entries = Vec::new();
+    for idx in 0..storage_len {
+        let dist = distances[idx];
+        if dist.is_finite() {
+            let coord = map
+                .coord_for_storage_index(idx)
+                .expect("reachable distance must reference active tile");
+            let pred = predecessors[idx]
+                .and_then(|pred_idx| map.coord_for_storage_index(pred_idx));
+            entries.push((coord, (dist, pred)));
+        }
+    }
+
+    DistanceMap::new(entries)
 }
 
 /// Checks if there is a clear line-of-sight between two coordinates.
@@ -540,9 +620,9 @@ mod tests {
 
         let distances = dijkstra(&map, start, |_| 1.0, f32::INFINITY);
 
-        assert!(distances.contains_key(&start));
+        assert!(distances.get(start).is_some());
         assert_eq!(distances[&start].0, 0.0); // Distance to self is 0
-        assert!(distances.contains_key(&CubeCoord::from_axial(1, 0)));
+        assert!(distances.get(CubeCoord::from_axial(1, 0)).is_some());
         assert_eq!(distances[&CubeCoord::from_axial(1, 0)].0, 1.0); // 1 step away
     }
 
