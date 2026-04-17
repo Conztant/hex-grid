@@ -456,80 +456,6 @@ where
     DistanceMap::new(entries)
 }
 
-/// Computes shortest path via Dijkstra and returns a reconstructed path.
-pub fn dijkstra_path<T, F>(
-    map: &HexMap<T>,
-    start: CubeCoord,
-    goal: CubeCoord,
-    cost_fn: F,
-    max_cost: f32,
-) -> Option<Path>
-where
-    F: Fn(CubeCoord) -> f32,
-{
-    let distances = dijkstra(map, start, cost_fn, max_cost);
-    distances.path_to(start, goal)
-}
-
-/// Returns wrapped-distance heuristic value suitable for A*.
-pub fn wrapped_heuristic<T>(map: &HexMap<T>, coord: CubeCoord, goal: CubeCoord) -> f32 {
-    map.wrapped_distance(coord, goal) as f32
-}
-
-/// A* helper that uses map wrapping semantics as heuristic.
-pub fn astar_wrapped<T, F>(
-    map: &HexMap<T>,
-    start: CubeCoord,
-    goal: CubeCoord,
-    cost_fn: F,
-) -> Option<Path>
-where
-    F: Fn(CubeCoord) -> f32,
-{
-    astar(map, start, goal, cost_fn, |coord| wrapped_heuristic(map, coord, goal))
-}
-
-/// A* convenience API using movement cost from tile payload.
-pub fn astar_weighted<T>(map: &HexMap<T>, start: CubeCoord, goal: CubeCoord) -> Option<Path>
-where
-    T: TileMovementCost,
-{
-    astar_wrapped(map, start, goal, |coord| {
-        map.get(coord)
-            .map(TileMovementCost::movement_cost)
-            .unwrap_or(f32::INFINITY)
-    })
-}
-
-/// Dijkstra convenience API using movement cost from tile payload.
-pub fn dijkstra_weighted<T>(map: &HexMap<T>, start: CubeCoord, max_cost: f32) -> DistanceMap
-where
-    T: TileMovementCost,
-{
-    dijkstra(map, start, |coord| {
-        map.get(coord)
-            .map(TileMovementCost::movement_cost)
-            .unwrap_or(f32::INFINITY)
-    }, max_cost)
-}
-
-/// Dijkstra shortest-path convenience API using movement cost from tile payload.
-pub fn dijkstra_path_weighted<T>(
-    map: &HexMap<T>,
-    start: CubeCoord,
-    goal: CubeCoord,
-    max_cost: f32,
-) -> Option<Path>
-where
-    T: TileMovementCost,
-{
-    dijkstra_path(map, start, goal, |coord| {
-        map.get(coord)
-            .map(TileMovementCost::movement_cost)
-            .unwrap_or(f32::INFINITY)
-    }, max_cost)
-}
-
 /// Checks if there is a clear line-of-sight between two coordinates.
 ///
 /// Uses the `linedraw` algorithm to find all tiles on the line from `from` to `to`,
@@ -648,22 +574,6 @@ mod tests {
     use super::*;
     use crate::{EdgePolicy, HexMap, HexMapConfig};
 
-    #[derive(Clone, Copy)]
-    struct TerrainTile {
-        blocked: bool,
-        cost: f32,
-    }
-
-    impl TileMovementCost for TerrainTile {
-        fn movement_cost(&self) -> f32 {
-            if self.blocked {
-                f32::INFINITY
-            } else {
-                self.cost
-            }
-        }
-    }
-
     #[test]
     fn test_path_creation() {
         let coords = vec![
@@ -765,52 +675,7 @@ mod tests {
         assert_eq!(distances[CubeCoord::from_axial(1, 0)].cost, 1.0); // 1 step away
     }
 
-    #[test]
-    fn test_dijkstra_path_helper() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 5,
-                height: 5,
-                wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |_| (),
-        );
 
-        let start = CubeCoord::from_axial(0, 0);
-        let goal = CubeCoord::from_axial(3, 0);
-        let path = dijkstra_path(&map, start, goal, |_| 1.0, f32::INFINITY).unwrap();
-        assert_eq!(path.coords.first(), Some(&start));
-        assert_eq!(path.coords.last(), Some(&goal));
-    }
-
-    #[test]
-    fn test_weighted_convenience_api() {
-        let map = HexMap::from_config(
-            HexMapConfig::Rectangular {
-                width: 4,
-                height: 4,
-                wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
-                orientation: crate::Orientation::FlatTop,
-            },
-            |coord| TerrainTile {
-                blocked: coord == CubeCoord::from_axial(1, 1),
-                cost: if coord.r == 0 { 1.0 } else { 2.0 },
-            },
-        );
-
-        let start = CubeCoord::from_axial(0, 0);
-        let goal = CubeCoord::from_axial(3, 0);
-
-        let path = astar_weighted(&map, start, goal).unwrap();
-        assert_eq!(path.coords.first(), Some(&start));
-        assert_eq!(path.coords.last(), Some(&goal));
-
-        let weighted_distances = dijkstra_weighted(&map, start, f32::INFINITY);
-        assert!(weighted_distances.get(goal).is_some());
-    }
 
     #[test]
     fn test_line_of_sight() {

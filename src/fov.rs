@@ -1,6 +1,11 @@
-use crate::{CubeCoord, HexMap, coords_in_range};
+use crate::{CubeCoord, HexMap, coords_in_range, has_line_of_sight};
 
 /// Returns all tiles visible from origin up to radius using raycast LOS checks.
+///
+/// A tile is visible if:
+/// 1. It is within the specified radius from origin
+/// 2. It exists in the map
+/// 3. There is a clear line-of-sight from origin to the tile
 pub fn visible_tiles<T, F>(
     map: &HexMap<T>,
     origin: CubeCoord,
@@ -14,28 +19,12 @@ where
         return Vec::new();
     }
 
-    let mut visible = Vec::new();
-    for target in coords_in_range(origin, radius)
+    coords_in_range(origin, radius)
         .into_iter()
-        .filter(|coord| map.contains(*coord))
-    {
-        let mut blocked = false;
-        let ray = origin.linedraw(target);
-        for &coord in ray.iter().skip(1).take(ray.len().saturating_sub(2)) {
-            if blocks_vision(coord) {
-                blocked = true;
-                break;
-            }
-        }
-
-        if !blocked {
-            visible.push(target);
-        }
-    }
-
-    visible.sort_unstable();
-    visible.dedup();
-    visible
+        .filter(|&coord| {
+            map.contains(coord) && has_line_of_sight(map, origin, coord, &blocks_vision)
+        })
+        .collect()
 }
 
 #[cfg(test)]

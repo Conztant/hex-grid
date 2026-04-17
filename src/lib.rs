@@ -12,9 +12,9 @@ pub use hex_map::{
 };
 pub use layout::{HexLayout, PixelCoord};
 pub use pathfinding::{
-    DistanceEntry, DistanceMap, Path, TileMovementCost, astar, astar_weighted, astar_wrapped,
-    dijkstra, dijkstra_path, dijkstra_path_weighted, dijkstra_weighted, has_line_of_sight,
-    smooth_path, wrapped_heuristic,
+    DistanceEntry, DistanceMap, Path, TileMovementCost, astar,
+    dijkstra, has_line_of_sight,
+    smooth_path,
 };
 
 #[cfg(test)]
