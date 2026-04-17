@@ -34,18 +34,33 @@ pub const DIAGONAL_DIRECTIONS: [CubeCoord; 6] = [
     CubeCoord { q: 1, r: 1, s: -2 },  // 5
 ];
 
+/// Small nudge values for line rasterization to break ties in Bresenham-style line drawing.
+/// These asymmetric values ensure consistent behavior when a point lies exactly on a grid boundary.
+/// See the `linedraw` method for usage details.
 const LINEDRAW_NUDGE_Q: f64 = 1e-6;
 const LINEDRAW_NUDGE_R: f64 = 2e-6;
 const LINEDRAW_NUDGE_S: f64 = -3e-6;
 
+/// Floating-point version of cube coordinates used for intermediate calculations.
+///
+/// This struct is used internally during line-drawing and interpolation operations
+/// where fractional coordinates are necessary before rounding back to integer cube coordinates.
+/// It maintains the cube coordinate invariant that q + r + s ≈ 0 (within floating-point precision).
 #[derive(Copy, Clone, Debug)]
 struct FloatCubeCoord {
+    /// Floating-point q-axis component.
     q: f64,
+    /// Floating-point r-axis component.
     r: f64,
+    /// Floating-point s-axis component.
     s: f64,
 }
 
 impl FloatCubeCoord {
+    /// Linear interpolation between two floating-point coordinates.
+    ///
+    /// Computes `a + t * (b - a)` for each axis, where t=0 gives `a` and t=1 gives `b`.
+    /// Used during line-drawing to compute intermediate points along a line.
     fn lerp(a: Self, b: Self, t: f64) -> Self {
         Self {
             q: a.q + (b.q - a.q) * t,
@@ -54,6 +69,11 @@ impl FloatCubeCoord {
         }
     }
 
+    /// Rounds fractional coordinates to the nearest integer cube coordinate.
+    ///
+    /// Uses a tie-breaking strategy: rounds each axis independently, then corrects
+    /// the axis with the largest rounding error to maintain the cube invariant (q + r + s = 0).
+    /// This ensures a valid integer cube coordinate is always returned.
     fn round(self) -> CubeCoord {
         let mut q = self.q.round() as i32;
         let mut r = self.r.round() as i32;
@@ -173,8 +193,20 @@ impl CubeCoord {
     /// Returns an ordered list of hexes forming a straight line from `self`
     /// to `other` (both endpoints inclusive).
     ///
-    /// Uses float lerp + cube rounding. A tiny asymmetric epsilon nudge is
-    /// applied to the start coordinate to break edge-tie rounding consistently.
+    /// Uses floating-point linear interpolation followed by cube coordinate rounding.
+    /// An asymmetric epsilon nudge (see `LINEDRAW_NUDGE_*` constants) is applied to the
+    /// start coordinate to consistently break ties when a point lies exactly on the boundary
+    /// between two hexes. This ensures deterministic behavior across different coordinate
+    /// systems and for bidirectional line queries.
+    ///
+    /// # Algorithm
+    /// 1. Compute the distance (cubic) between start and end
+    /// 2. If distance is 0, return just the start coordinate
+    /// 3. Otherwise, interpolate n+1 points from nudged start toward end
+    /// 4. Round each floating-point coordinate to the nearest integer cube coordinate
+    ///
+    /// # Complexity
+    /// O(distance(self, other)) due to the linear interpolation and rounding.
     pub fn linedraw(self, other: Self) -> Vec<Self> {
         let n = self.distance(other);
         if n == 0 {
@@ -193,9 +225,32 @@ impl CubeCoord {
             .map(|i| FloatCubeCoord::lerp(a, b, step * i as f64).round())
             .collect()
     }
+
+    /// Wraps this coordinate on the q-axis for cylindrical wrapping.
+    /// The q-coordinate is normalized to [0, width), while r and s remain unchanged.
+    /// 
+    /// This is useful for toroidal/cylindrical map wrapping where the horizontal
+    /// axis (q) wraps around but the vertical axis (r) is bounded.
+    ///
+    /// # Panics
+    /// Panics if `width <= 0`.
+    pub fn wrap_cylindrical(self, width: i32) -> Self {
+        debug_assert!(width > 0, "width must be positive");
+        
+        let wrapped_q = if self.q < 0 {
+            self.q.rem_euclid(width)
+        } else {
+            self.q % width
+        };
+        
+        // Maintain the invariant q + r + s = 0 by recalculating s
+        Self::new(wrapped_q, self.r, -wrapped_q - self.r)
+    }
 }
 
 impl Add for CubeCoord {
+    /// Vector addition of two cube coordinates.
+    /// Adds each component (q, r, s) separately.
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
         Self::new(self.q + rhs.q, self.r + rhs.r, self.s + rhs.s)
@@ -203,6 +258,8 @@ impl Add for CubeCoord {
 }
 
 impl Sub for CubeCoord {
+    /// Vector subtraction of two cube coordinates.
+    /// Subtracts each component (q, r, s) separately.
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
         Self::new(self.q - rhs.q, self.r - rhs.r, self.s - rhs.s)
@@ -210,6 +267,9 @@ impl Sub for CubeCoord {
 }
 
 impl Mul<i32> for CubeCoord {
+    /// Scalar multiplication of a coordinate by an integer factor.
+    /// Scales each component (q, r, s) by the given factor.
+    /// Multiplication by 0 yields the origin (0, 0, 0).
     type Output = Self;
     fn mul(self, factor: i32) -> Self {
         Self::new(self.q * factor, self.r * factor, self.s * factor)
@@ -217,6 +277,8 @@ impl Mul<i32> for CubeCoord {
 }
 
 impl Mul<CubeCoord> for i32 {
+    /// Commutative scalar multiplication: factor * coordinate.
+    /// Equivalent to coordinate * factor.
     type Output = CubeCoord;
     fn mul(self, rhs: CubeCoord) -> CubeCoord {
         rhs * self
@@ -224,8 +286,211 @@ impl Mul<CubeCoord> for i32 {
 }
 
 impl Neg for CubeCoord {
+    /// Negation of a coordinate, equivalent to 180-degree rotation around the origin.
+    /// The result is (-q, -r, -s).
     type Output = Self;
     fn neg(self) -> Self {
         Self::new(-self.q, -self.r, -self.s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CubeCoord;
+
+    #[test]
+    fn add_coords() {
+        let a = CubeCoord::new(1, -2, 1);
+        let b = CubeCoord::new(-1, 3, -2);
+        assert_eq!(a + b, CubeCoord::new(0, 1, -1));
+    }
+
+    #[test]
+    fn sub_coords() {
+        let a = CubeCoord::new(3, -1, -2);
+        let b = CubeCoord::new(1, 0, -1);
+        assert_eq!(a - b, CubeCoord::new(2, -1, -1));
+    }
+
+    #[test]
+    fn scale_coord() {
+        let a = CubeCoord::new(1, -2, 1);
+        assert_eq!(a * 3, CubeCoord::new(3, -6, 3));
+        assert_eq!(3 * a, CubeCoord::new(3, -6, 3));
+    }
+
+    #[test]
+    fn negate_coord() {
+        let a = CubeCoord::new(1, -2, 1);
+        assert_eq!(-a, CubeCoord::new(-1, 2, -1));
+    }
+
+    #[test]
+    fn distance_adjacent_is_one() {
+        let origin = CubeCoord::new(0, 0, 0);
+        for dir in 0..6 {
+            assert_eq!(origin.distance(origin.neighbor(dir)), 1);
+        }
+    }
+
+    #[test]
+    fn distance_symmetric() {
+        let a = CubeCoord::new(2, -3, 1);
+        let b = CubeCoord::new(-1, 4, -3);
+        assert_eq!(a.distance(b), b.distance(a));
+    }
+
+    #[test]
+    fn distance_to_self_is_zero() {
+        let a = CubeCoord::new(5, -2, -3);
+        assert_eq!(a.distance(a), 0);
+    }
+
+    #[test]
+    fn distance_known_values() {
+        let origin = CubeCoord::new(0, 0, 0);
+        assert_eq!(origin.distance(CubeCoord::new(3, -3, 0)), 3);
+        assert_eq!(origin.distance(CubeCoord::new(2, -1, -1)), 2);
+    }
+
+    #[test]
+    fn neighbors_all_distance_one() {
+        let origin = CubeCoord::new(0, 0, 0);
+        for n in origin.neighbors() {
+            assert_eq!(origin.distance(n), 1);
+        }
+    }
+
+    #[test]
+    fn diagonal_neighbors_all_distance_two() {
+        let origin = CubeCoord::new(0, 0, 0);
+        for n in origin.diagonal_neighbors() {
+            assert_eq!(origin.distance(n), 2);
+        }
+    }
+
+    #[test]
+    fn six_right_rotations_return_to_origin() {
+        let hex = CubeCoord::new(1, -2, 1);
+        let mut current = hex;
+        for _ in 0..6 {
+            current = current.rotate_right();
+        }
+        assert_eq!(current, hex);
+    }
+
+    #[test]
+    fn six_left_rotations_return_to_origin() {
+        let hex = CubeCoord::new(2, -1, -1);
+        let mut current = hex;
+        for _ in 0..6 {
+            current = current.rotate_left();
+        }
+        assert_eq!(current, hex);
+    }
+
+    #[test]
+    fn rotate_right_then_left_is_identity() {
+        let hex = CubeCoord::new(3, -1, -2);
+        assert_eq!(hex.rotate_right().rotate_left(), hex);
+    }
+
+    #[test]
+    fn rotate_around_center() {
+        let hex = CubeCoord::new(2, 0, -2);
+        let center = CubeCoord::new(1, 0, -1);
+        let rotated = hex
+            .rotate_right_around(center)
+            .rotate_right_around(center)
+            .rotate_right_around(center);
+        assert_eq!(rotated.distance(center), hex.distance(center));
+    }
+
+    #[test]
+    fn reflect_q_twice_is_identity() {
+        let hex = CubeCoord::new(1, -3, 2);
+        assert_eq!(hex.reflect_q().reflect_q(), hex);
+    }
+
+    #[test]
+    fn reflect_r_twice_is_identity() {
+        let hex = CubeCoord::new(1, -3, 2);
+        assert_eq!(hex.reflect_r().reflect_r(), hex);
+    }
+
+    #[test]
+    fn reflect_s_twice_is_identity() {
+        let hex = CubeCoord::new(1, -3, 2);
+        assert_eq!(hex.reflect_s().reflect_s(), hex);
+    }
+
+    #[test]
+    fn reflect_q_preserves_q() {
+        let hex = CubeCoord::new(2, -1, -1);
+        assert_eq!(hex.reflect_q().q, hex.q);
+    }
+
+    #[test]
+    fn linedraw_endpoints() {
+        let a = CubeCoord::new(0, 0, 0);
+        let b = CubeCoord::new(4, -2, -2);
+        let line = a.linedraw(b);
+        assert_eq!(*line.first().unwrap(), a);
+        assert_eq!(*line.last().unwrap(), b);
+    }
+
+    #[test]
+    fn linedraw_length_equals_distance_plus_one() {
+        let a = CubeCoord::new(0, 0, 0);
+        let b = CubeCoord::new(3, -1, -2);
+        let line = a.linedraw(b);
+        assert_eq!(line.len(), (a.distance(b) + 1) as usize);
+    }
+
+    #[test]
+    fn linedraw_consecutive_steps_are_adjacent() {
+        let a = CubeCoord::new(0, 0, 0);
+        let b = CubeCoord::new(5, -3, -2);
+        let line = a.linedraw(b);
+        for w in line.windows(2) {
+            assert_eq!(w[0].distance(w[1]), 1);
+        }
+    }
+
+    #[test]
+    fn linedraw_same_point_returns_single_element() {
+        let a = CubeCoord::new(1, -2, 1);
+        let line = a.linedraw(a);
+        assert_eq!(line, vec![a]);
+    }
+
+    #[test]
+    fn wrap_cylindrical_within_bounds() {
+        let coord = CubeCoord::from_axial(2, 3);
+        let wrapped = coord.wrap_cylindrical(5);
+        assert_eq!(wrapped, coord);
+    }
+
+    #[test]
+    fn wrap_cylindrical_positive_overflow() {
+        let coord = CubeCoord::from_axial(7, 2);
+        let wrapped = coord.wrap_cylindrical(5);
+        assert_eq!(wrapped.q, 2);
+        assert_eq!(wrapped.r, 2);
+    }
+
+    #[test]
+    fn wrap_cylindrical_negative_underflow() {
+        let coord = CubeCoord::from_axial(-3, 1);
+        let wrapped = coord.wrap_cylindrical(5);
+        assert_eq!(wrapped.q, 2);
+        assert_eq!(wrapped.r, 1);
+    }
+
+    #[test]
+    fn wrap_cylindrical_preserves_invariant() {
+        let coord = CubeCoord::from_axial(7, 3);
+        let wrapped = coord.wrap_cylindrical(5);
+        assert_eq!(wrapped.q + wrapped.r + wrapped.s, 0);
     }
 }
