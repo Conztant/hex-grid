@@ -4,6 +4,11 @@ use std::ops::Index;
 
 use crate::{CubeCoord, HexMap};
 
+/// Trait for tile payloads that carry movement cost information.
+pub trait TileMovementCost {
+    fn movement_cost(&self) -> f32;
+}
+
 /// A path through hex coordinates with associated cost information.
 #[derive(Clone, Debug)]
 pub struct Path {
@@ -13,14 +18,23 @@ pub struct Path {
     pub cost: f32,
 }
 
+/// Cost and predecessor for a tile in a [`DistanceMap`].
+#[derive(Copy, Clone, Debug)]
+pub struct DistanceEntry {
+    /// The shortest known cost to reach this tile from the search origin.
+    pub cost: f32,
+    /// The preceding tile on the shortest path, or `None` for the origin tile.
+    pub predecessor: Option<CubeCoord>,
+}
+
 /// Dense distance results keyed by coordinate through binary search.
 #[derive(Clone, Debug, Default)]
 pub struct DistanceMap {
-    entries: Vec<(CubeCoord, (f32, Option<CubeCoord>))>,
+    entries: Vec<(CubeCoord, DistanceEntry)>,
 }
 
 impl DistanceMap {
-    pub fn new(mut entries: Vec<(CubeCoord, (f32, Option<CubeCoord>))>) -> Self {
+    pub fn new(mut entries: Vec<(CubeCoord, DistanceEntry)>) -> Self {
         entries.sort_by_key(|(coord, _)| *coord);
         Self { entries }
     }
@@ -33,32 +47,49 @@ impl DistanceMap {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, coord: CubeCoord) -> Option<&(f32, Option<CubeCoord>)> {
+    pub fn get(&self, coord: CubeCoord) -> Option<&DistanceEntry> {
         self.entries
             .binary_search_by_key(&coord, |(entry_coord, _)| *entry_coord)
             .ok()
             .map(|idx| &self.entries[idx].1)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &(CubeCoord, (f32, Option<CubeCoord>))> {
+    pub fn iter(&self) -> impl Iterator<Item = &(CubeCoord, DistanceEntry)> {
         self.entries.iter()
+    }
+
+    /// Reconstructs a start->goal path from predecessor data.
+    pub fn path_to(&self, start: CubeCoord, goal: CubeCoord) -> Option<Path> {
+        let goal_entry = self.get(goal)?;
+        let mut coords = Vec::new();
+        let mut current = goal;
+        coords.push(current);
+
+        while current != start {
+            let pred = self.get(current)?.predecessor?;
+            current = pred;
+            coords.push(current);
+        }
+
+        coords.reverse();
+        Some(Path::new(coords, goal_entry.cost))
     }
 }
 
 impl<'a> IntoIterator for &'a DistanceMap {
-    type Item = &'a (CubeCoord, (f32, Option<CubeCoord>));
-    type IntoIter = std::slice::Iter<'a, (CubeCoord, (f32, Option<CubeCoord>))>;
+    type Item = &'a (CubeCoord, DistanceEntry);
+    type IntoIter = std::slice::Iter<'a, (CubeCoord, DistanceEntry)>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.entries.iter()
     }
 }
 
-impl Index<&CubeCoord> for DistanceMap {
-    type Output = (f32, Option<CubeCoord>);
+impl Index<CubeCoord> for DistanceMap {
+    type Output = DistanceEntry;
 
-    fn index(&self, index: &CubeCoord) -> &Self::Output {
-        self.get(*index)
+    fn index(&self, index: CubeCoord) -> &Self::Output {
+        self.get(index)
             .unwrap_or_else(|| panic!("coordinate {:?} not found in DistanceMap", index))
     }
 }
@@ -418,11 +449,85 @@ where
                 .expect("reachable distance must reference active tile");
             let pred = predecessors[idx]
                 .and_then(|pred_idx| map.coord_for_storage_index(pred_idx));
-            entries.push((coord, (dist, pred)));
+            entries.push((coord, DistanceEntry { cost: dist, predecessor: pred }));
         }
     }
 
     DistanceMap::new(entries)
+}
+
+/// Computes shortest path via Dijkstra and returns a reconstructed path.
+pub fn dijkstra_path<T, F>(
+    map: &HexMap<T>,
+    start: CubeCoord,
+    goal: CubeCoord,
+    cost_fn: F,
+    max_cost: f32,
+) -> Option<Path>
+where
+    F: Fn(CubeCoord) -> f32,
+{
+    let distances = dijkstra(map, start, cost_fn, max_cost);
+    distances.path_to(start, goal)
+}
+
+/// Returns wrapped-distance heuristic value suitable for A*.
+pub fn wrapped_heuristic<T>(map: &HexMap<T>, coord: CubeCoord, goal: CubeCoord) -> f32 {
+    map.wrapped_distance(coord, goal) as f32
+}
+
+/// A* helper that uses map wrapping semantics as heuristic.
+pub fn astar_wrapped<T, F>(
+    map: &HexMap<T>,
+    start: CubeCoord,
+    goal: CubeCoord,
+    cost_fn: F,
+) -> Option<Path>
+where
+    F: Fn(CubeCoord) -> f32,
+{
+    astar(map, start, goal, cost_fn, |coord| wrapped_heuristic(map, coord, goal))
+}
+
+/// A* convenience API using movement cost from tile payload.
+pub fn astar_weighted<T>(map: &HexMap<T>, start: CubeCoord, goal: CubeCoord) -> Option<Path>
+where
+    T: TileMovementCost,
+{
+    astar_wrapped(map, start, goal, |coord| {
+        map.get(coord)
+            .map(TileMovementCost::movement_cost)
+            .unwrap_or(f32::INFINITY)
+    })
+}
+
+/// Dijkstra convenience API using movement cost from tile payload.
+pub fn dijkstra_weighted<T>(map: &HexMap<T>, start: CubeCoord, max_cost: f32) -> DistanceMap
+where
+    T: TileMovementCost,
+{
+    dijkstra(map, start, |coord| {
+        map.get(coord)
+            .map(TileMovementCost::movement_cost)
+            .unwrap_or(f32::INFINITY)
+    }, max_cost)
+}
+
+/// Dijkstra shortest-path convenience API using movement cost from tile payload.
+pub fn dijkstra_path_weighted<T>(
+    map: &HexMap<T>,
+    start: CubeCoord,
+    goal: CubeCoord,
+    max_cost: f32,
+) -> Option<Path>
+where
+    T: TileMovementCost,
+{
+    dijkstra_path(map, start, goal, |coord| {
+        map.get(coord)
+            .map(TileMovementCost::movement_cost)
+            .unwrap_or(f32::INFINITY)
+    }, max_cost)
 }
 
 /// Checks if there is a clear line-of-sight between two coordinates.
@@ -541,7 +646,23 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{HexMap, HexMapConfig};
+    use crate::{EdgePolicy, HexMap, HexMapConfig};
+
+    #[derive(Clone, Copy)]
+    struct TerrainTile {
+        blocked: bool,
+        cost: f32,
+    }
+
+    impl TileMovementCost for TerrainTile {
+        fn movement_cost(&self) -> f32 {
+            if self.blocked {
+                f32::INFINITY
+            } else {
+                self.cost
+            }
+        }
+    }
 
     #[test]
     fn test_path_creation() {
@@ -595,7 +716,16 @@ mod tests {
 
     #[test]
     fn test_astar_simple() {
-        let map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| ());
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
         let start = CubeCoord::from_axial(0, 0);
         let goal = CubeCoord::from_axial(2, 0);
 
@@ -615,20 +745,85 @@ mod tests {
 
     #[test]
     fn test_dijkstra_simple() {
-        let map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| ());
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
         let start = CubeCoord::from_axial(0, 0);
 
         let distances = dijkstra(&map, start, |_| 1.0, f32::INFINITY);
 
         assert!(distances.get(start).is_some());
-        assert_eq!(distances[&start].0, 0.0); // Distance to self is 0
+        assert_eq!(distances[start].cost, 0.0); // Distance to self is 0
         assert!(distances.get(CubeCoord::from_axial(1, 0)).is_some());
-        assert_eq!(distances[&CubeCoord::from_axial(1, 0)].0, 1.0); // 1 step away
+        assert_eq!(distances[CubeCoord::from_axial(1, 0)].cost, 1.0); // 1 step away
+    }
+
+    #[test]
+    fn test_dijkstra_path_helper() {
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
+
+        let start = CubeCoord::from_axial(0, 0);
+        let goal = CubeCoord::from_axial(3, 0);
+        let path = dijkstra_path(&map, start, goal, |_| 1.0, f32::INFINITY).unwrap();
+        assert_eq!(path.coords.first(), Some(&start));
+        assert_eq!(path.coords.last(), Some(&goal));
+    }
+
+    #[test]
+    fn test_weighted_convenience_api() {
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 4,
+                height: 4,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |coord| TerrainTile {
+                blocked: coord == CubeCoord::from_axial(1, 1),
+                cost: if coord.r == 0 { 1.0 } else { 2.0 },
+            },
+        );
+
+        let start = CubeCoord::from_axial(0, 0);
+        let goal = CubeCoord::from_axial(3, 0);
+
+        let path = astar_weighted(&map, start, goal).unwrap();
+        assert_eq!(path.coords.first(), Some(&start));
+        assert_eq!(path.coords.last(), Some(&goal));
+
+        let weighted_distances = dijkstra_weighted(&map, start, f32::INFINITY);
+        assert!(weighted_distances.get(goal).is_some());
     }
 
     #[test]
     fn test_line_of_sight() {
-        let map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| ());
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
         let from = CubeCoord::from_axial(0, 0);
         let to = CubeCoord::from_axial(3, 0);
 
@@ -638,7 +833,16 @@ mod tests {
 
     #[test]
     fn test_line_of_sight_blocked() {
-        let mut map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| false);
+        let mut map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| false,
+        );
         let from = CubeCoord::from_axial(0, 0);
         let blocked = CubeCoord::from_axial(1, 0);
         let to = CubeCoord::from_axial(3, 0);
@@ -653,7 +857,16 @@ mod tests {
 
     #[test]
     fn test_smooth_path() {
-        let map = HexMap::from_config(HexMapConfig::rectangular(10, 10), |_| ());
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 10,
+                height: 10,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
         let coords = vec![
             CubeCoord::from_axial(0, 0),
             CubeCoord::from_axial(1, 0),

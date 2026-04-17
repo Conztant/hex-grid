@@ -100,6 +100,16 @@ pub fn spiral(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
     results
 }
 
+/// Converts a flat storage index to a [`CubeCoord`].
+///
+/// Storage is row-major: `idx = r * width + q` (local axes).
+/// `origin_q`/`origin_r` offset local coordinates to world space.
+fn idx_to_coord(idx: usize, width: i32, origin_q: i32, origin_r: i32) -> CubeCoord {
+    let q = (idx as i32) % width;
+    let r = (idx as i32) / width;
+    CubeCoord::from_axial(origin_q + q, origin_r + r)
+}
+
 #[derive(Clone, Debug)]
 struct BitMask {
     words: Vec<u64>,
@@ -161,16 +171,112 @@ pub enum WrappingMode {
     /// - FlatTop: wraps q, bounded on r
     /// - PointyTop: wraps r, bounded on q
     Cylindrical,
+    /// Wraps both q and r axes.
+    Toroidal,
+}
+
+/// Controls behavior at map edges.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum EdgePolicy {
+    /// Out-of-bounds coordinates are inaccessible.
+    Clamp,
+    /// Alias policy for explicit hard boundary semantics.
+    Blocked,
+}
+
+/// Reusable mask payload for custom and imported map shapes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShapeMask {
+    pub origin_q: i32,
+    pub origin_r: i32,
+    pub width: i32,
+    pub height: i32,
+    pub active: Vec<bool>,
+}
+
+impl ShapeMask {
+    /// Builds a shape mask from ASCII rows.
+    /// `active_char` marks active cells; all other characters are inactive.
+    pub fn from_ascii(
+        origin_q: i32,
+        origin_r: i32,
+        rows: &[&str],
+        active_char: char,
+    ) -> Result<Self, HexMapBuildError> {
+        let height = rows.len() as i32;
+        let width = rows.first().map(|r| r.chars().count() as i32).unwrap_or(0);
+
+        if width <= 0 || height <= 0 {
+            return Err(HexMapBuildError::InvalidShapeMaskDimensions { width, height });
+        }
+
+        let mut active = Vec::with_capacity((width * height) as usize);
+        for row in rows {
+            let row_width = row.chars().count() as i32;
+            if row_width != width {
+                return Err(HexMapBuildError::InvalidShapeMaskData {
+                    expected: (width * height) as usize,
+                    actual: (active.len() + row.chars().count()) as usize,
+                });
+            }
+
+            for ch in row.chars() {
+                active.push(ch == active_char);
+            }
+        }
+
+        Ok(Self {
+            origin_q,
+            origin_r,
+            width,
+            height,
+            active,
+        })
+    }
+}
+
+/// Errors returned when map construction input is invalid.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HexMapBuildError {
+    InvalidDimensions { width: i32, height: i32 },
+    InvalidRadius { radius: i32 },
+    InvalidSideLength { side_length: i32 },
+    InvalidShapeMaskDimensions { width: i32, height: i32 },
+    InvalidShapeMaskData { expected: usize, actual: usize },
 }
 
 /// Full map configuration used to construct a `HexMap`.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HexMapConfig {
     /// Axial rectangle with q in [0, width) and r in [0, height).
     Rectangular {
         width: i32,
         height: i32,
         wrapping: Option<WrappingMode>,
+        edge_policy: EdgePolicy,
+        orientation: Orientation,
+    },
+    /// Axial rectangle anchored at a custom world origin.
+    Parallelogram {
+        origin_q: i32,
+        origin_r: i32,
+        width: i32,
+        height: i32,
+        wrapping: Option<WrappingMode>,
+        edge_policy: EdgePolicy,
+        orientation: Orientation,
+    },
+    /// Triangle in axial space where dq >= 0, dr >= 0, dq + dr < side_length.
+    Triangle {
+        origin_q: i32,
+        origin_r: i32,
+        side_length: i32,
+        orientation: Orientation,
+    },
+    /// Rhombus in axial space represented by equal-width and equal-height bounds.
+    Rhombus {
+        center: CubeCoord,
+        radius: i32,
         orientation: Orientation,
     },
     /// Hexagon centered on origin with max cube distance <= radius.
@@ -178,58 +284,21 @@ pub enum HexMapConfig {
         radius: i32,
         orientation: Orientation,
     },
-}
-
-impl HexMapConfig {
-    pub fn rectangular(width: i32, height: i32) -> Self {
-        Self::Rectangular {
-            width,
-            height,
-            wrapping: None,
-            orientation: Orientation::FlatTop,
-        }
-    }
-
-    pub fn wrapping_rectangular(width: i32, height: i32, wrapping: WrappingMode) -> Self {
-        Self::Rectangular {
-            width,
-            height,
-            wrapping: Some(wrapping),
-            orientation: Orientation::FlatTop,
-        }
-    }
-
-    pub fn hexagon(radius: i32) -> Self {
-        Self::Hexagon {
-            radius,
-            orientation: Orientation::FlatTop,
-        }
-    }
-
-    pub fn with_orientation(mut self, orientation: Orientation) -> Self {
-        match &mut self {
-            Self::Rectangular {
-                orientation: slot, ..
-            }
-            | Self::Hexagon {
-                orientation: slot, ..
-            } => {
-                *slot = orientation;
-            }
-        }
-        self
-    }
-}
-
-impl Default for HexMapConfig {
-    fn default() -> Self {
-        Self::rectangular(0, 0)
-    }
+    /// Arbitrary map footprint from a supplied occupancy mask.
+    CustomMask {
+        mask: ShapeMask,
+        wrapping: Option<WrappingMode>,
+        edge_policy: EdgePolicy,
+        orientation: Orientation,
+    },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ShapeKind {
-    Rectangular { wrapping: Option<WrappingMode> },
+    Bounded {
+        wrapping: Option<WrappingMode>,
+        edge_policy: EdgePolicy,
+    },
     Radius { radius: i32 },
 }
 
@@ -259,7 +328,10 @@ impl<T> HexMap<T> {
             width: 0,
             height: 0,
             orientation,
-            shape: ShapeKind::Rectangular { wrapping: None },
+            shape: ShapeKind::Bounded {
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+            },
             occupancy: BitMask::new_empty(0),
             active_len: 0,
             data: Vec::new(),
@@ -267,7 +339,15 @@ impl<T> HexMap<T> {
     }
 
     /// Creates a map from a complete configuration.
-    pub fn from_config<F>(config: HexMapConfig, mut init_fn: F) -> Self
+    pub fn from_config<F>(config: HexMapConfig, init_fn: F) -> Self
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        Self::try_from_config(config, init_fn).expect("invalid HexMap configuration")
+    }
+
+    /// Creates a map from a complete configuration, returning validation errors.
+    pub fn try_from_config<F>(config: HexMapConfig, mut init_fn: F) -> Result<Self, HexMapBuildError>
     where
         F: FnMut(CubeCoord) -> T,
     {
@@ -276,27 +356,75 @@ impl<T> HexMap<T> {
                 width,
                 height,
                 wrapping,
+                edge_policy,
                 orientation,
-            } => Self::build_rectangular(width, height, wrapping, orientation, &mut init_fn),
+            } => Self::build_rectangular(
+                0,
+                0,
+                width,
+                height,
+                wrapping,
+                edge_policy,
+                orientation,
+                &mut init_fn,
+            ),
+            HexMapConfig::Parallelogram {
+                origin_q,
+                origin_r,
+                width,
+                height,
+                wrapping,
+                edge_policy,
+                orientation,
+            } => Self::build_rectangular(
+                origin_q,
+                origin_r,
+                width,
+                height,
+                wrapping,
+                edge_policy,
+                orientation,
+                &mut init_fn,
+            ),
+            HexMapConfig::Triangle {
+                origin_q,
+                origin_r,
+                side_length,
+                orientation,
+            } => Self::build_triangle(origin_q, origin_r, side_length, orientation, &mut init_fn),
+            HexMapConfig::Rhombus {
+                center,
+                radius,
+                orientation,
+            } => Self::build_rhombus(center, radius, orientation, &mut init_fn),
             HexMapConfig::Hexagon {
                 radius,
                 orientation,
             } => Self::build_hexagon(radius, orientation, &mut init_fn),
+            HexMapConfig::CustomMask {
+                mask,
+                wrapping,
+                edge_policy,
+                orientation,
+            } => Self::build_custom_mask(mask, wrapping, edge_policy, orientation, &mut init_fn),
         }
     }
 
     fn build_rectangular<F>(
+        origin_q: i32,
+        origin_r: i32,
         width: i32,
         height: i32,
         wrapping: Option<WrappingMode>,
+        edge_policy: EdgePolicy,
         orientation: Orientation,
         init_fn: &mut F,
-    ) -> Self
+    ) -> Result<Self, HexMapBuildError>
     where
         F: FnMut(CubeCoord) -> T,
     {
         if width <= 0 || height <= 0 {
-            return Self::empty(orientation);
+            return Err(HexMapBuildError::InvalidDimensions { width, height });
         }
 
         let capacity = (width * height) as usize;
@@ -304,30 +432,37 @@ impl<T> HexMap<T> {
 
         for r in 0..height {
             for q in 0..width {
-                let coord = CubeCoord::from_axial(q, r);
+                let coord = CubeCoord::from_axial(origin_q + q, origin_r + r);
                 data.push(init_fn(coord));
             }
         }
 
-        Self {
-            origin_q: 0,
-            origin_r: 0,
+        Ok(Self {
+            origin_q,
+            origin_r,
             width,
             height,
             orientation,
-            shape: ShapeKind::Rectangular { wrapping },
+            shape: ShapeKind::Bounded {
+                wrapping,
+                edge_policy,
+            },
             occupancy: BitMask::new_filled(capacity),
             active_len: capacity,
             data,
-        }
+        })
     }
 
-    fn build_hexagon<F>(radius: i32, orientation: Orientation, mut init_fn: F) -> Self
+    fn build_hexagon<F>(
+        radius: i32,
+        orientation: Orientation,
+        mut init_fn: F,
+    ) -> Result<Self, HexMapBuildError>
     where
         F: FnMut(CubeCoord) -> T,
     {
         if radius < 0 {
-            return Self::empty(orientation);
+            return Err(HexMapBuildError::InvalidRadius { radius });
         }
 
         let width = 2 * radius + 1;
@@ -354,7 +489,7 @@ impl<T> HexMap<T> {
 
         let active_len = occupancy.count_ones();
 
-        Self {
+        Ok(Self {
             origin_q,
             origin_r,
             width,
@@ -364,7 +499,142 @@ impl<T> HexMap<T> {
             occupancy,
             active_len,
             data,
+        })
+    }
+
+    fn build_triangle<F>(
+        origin_q: i32,
+        origin_r: i32,
+        side_length: i32,
+        orientation: Orientation,
+        mut init_fn: F,
+    ) -> Result<Self, HexMapBuildError>
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        if side_length <= 0 {
+            return Err(HexMapBuildError::InvalidSideLength { side_length });
         }
+
+        let width = side_length;
+        let height = side_length;
+        let capacity = (width * height) as usize;
+
+        let mut data = Vec::with_capacity(capacity);
+        let mut occupancy = BitMask::new_empty(capacity);
+
+        for r in 0..height {
+            for q in 0..width {
+                let world_q = origin_q + q;
+                let world_r = origin_r + r;
+                let idx = (r * width + q) as usize;
+                if q + r < side_length {
+                    occupancy.set(idx);
+                }
+                data.push(init_fn(CubeCoord::from_axial(world_q, world_r)));
+            }
+        }
+
+        let active_len = occupancy.count_ones();
+
+        Ok(Self {
+            origin_q,
+            origin_r,
+            width,
+            height,
+            orientation,
+            shape: ShapeKind::Bounded {
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+            },
+            occupancy,
+            active_len,
+            data,
+        })
+    }
+
+    fn build_rhombus<F>(
+        center: CubeCoord,
+        radius: i32,
+        orientation: Orientation,
+        mut init_fn: F,
+    ) -> Result<Self, HexMapBuildError>
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        if radius < 0 {
+            return Err(HexMapBuildError::InvalidRadius { radius });
+        }
+
+        let side = radius * 2 + 1;
+        Self::build_rectangular(
+            center.q - radius,
+            center.r - radius,
+            side,
+            side,
+            None,
+            EdgePolicy::Clamp,
+            orientation,
+            &mut init_fn,
+        )
+    }
+
+    fn build_custom_mask<F>(
+        mask: ShapeMask,
+        wrapping: Option<WrappingMode>,
+        edge_policy: EdgePolicy,
+        orientation: Orientation,
+        mut init_fn: F,
+    ) -> Result<Self, HexMapBuildError>
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        if mask.width <= 0 || mask.height <= 0 {
+            return Err(HexMapBuildError::InvalidShapeMaskDimensions {
+                width: mask.width,
+                height: mask.height,
+            });
+        }
+
+        let expected = (mask.width * mask.height) as usize;
+        if mask.active.len() != expected {
+            return Err(HexMapBuildError::InvalidShapeMaskData {
+                expected,
+                actual: mask.active.len(),
+            });
+        }
+
+        let mut data = Vec::with_capacity(expected);
+        let mut occupancy = BitMask::new_empty(expected);
+
+        for r in 0..mask.height {
+            for q in 0..mask.width {
+                let idx = (r * mask.width + q) as usize;
+                if mask.active[idx] {
+                    occupancy.set(idx);
+                }
+
+                let coord = CubeCoord::from_axial(mask.origin_q + q, mask.origin_r + r);
+                data.push(init_fn(coord));
+            }
+        }
+
+        let active_len = occupancy.count_ones();
+
+        Ok(Self {
+            origin_q: mask.origin_q,
+            origin_r: mask.origin_r,
+            width: mask.width,
+            height: mask.height,
+            orientation,
+            shape: ShapeKind::Bounded {
+                wrapping,
+                edge_policy,
+            },
+            occupancy,
+            active_len,
+            data,
+        })
     }
 
     fn wrap_axis(span: i32, v: i32) -> i32 {
@@ -379,16 +649,30 @@ impl<T> HexMap<T> {
         let mut local_q = coord.q - self.origin_q;
         let mut local_r = coord.r - self.origin_r;
 
-        if let ShapeKind::Rectangular {
-            wrapping: Some(WrappingMode::Cylindrical),
+        if let ShapeKind::Bounded {
+            wrapping,
+            edge_policy,
         } = self.shape
         {
-            match self.orientation {
-                Orientation::FlatTop => {
+            match wrapping {
+                Some(WrappingMode::Cylindrical) => match self.orientation {
+                    Orientation::FlatTop => {
+                        local_q = Self::wrap_axis(self.width, local_q);
+                    }
+                    Orientation::PointyTop => {
+                        local_r = Self::wrap_axis(self.height, local_r);
+                    }
+                },
+                Some(WrappingMode::Toroidal) => {
                     local_q = Self::wrap_axis(self.width, local_q);
-                }
-                Orientation::PointyTop => {
                     local_r = Self::wrap_axis(self.height, local_r);
+                }
+                None => {
+                    if local_r < 0 || local_r >= self.height || local_q < 0 || local_q >= self.width {
+                        match edge_policy {
+                            EdgePolicy::Clamp | EdgePolicy::Blocked => return None,
+                        }
+                    }
                 }
             }
         }
@@ -410,9 +694,7 @@ impl<T> HexMap<T> {
     }
 
     fn coord_for_index(&self, idx: usize) -> CubeCoord {
-        let q = (idx as i32) % self.width;
-        let r = (idx as i32) / self.width;
-        CubeCoord::from_axial(self.origin_q + q, self.origin_r + r)
+        idx_to_coord(idx, self.width, self.origin_q, self.origin_r)
     }
 
     pub(crate) fn storage_len(&self) -> usize {
@@ -484,8 +766,34 @@ impl<T> HexMap<T> {
     /// Returns the wrapping mode if this is a wrapped rectangular map.
     pub fn wrapping_mode(&self) -> Option<WrappingMode> {
         match self.shape {
-            ShapeKind::Rectangular { wrapping } => wrapping,
+            ShapeKind::Bounded { wrapping, .. } => wrapping,
             ShapeKind::Radius { .. } => None,
+        }
+    }
+
+    pub fn edge_policy(&self) -> Option<EdgePolicy> {
+        match self.shape {
+            ShapeKind::Bounded { edge_policy, .. } => Some(edge_policy),
+            ShapeKind::Radius { .. } => None,
+        }
+    }
+
+    /// Distance helper that respects configured map wrapping.
+    pub fn wrapped_distance(&self, from: CubeCoord, to: CubeCoord) -> i32 {
+        match self.wrapping_mode() {
+            Some(WrappingMode::Cylindrical) => {
+                let span = match self.orientation {
+                    Orientation::FlatTop => self.width,
+                    Orientation::PointyTop => self.height,
+                };
+                from.cylindrical_distance(
+                    to,
+                    span,
+                    matches!(self.orientation, Orientation::FlatTop),
+                )
+            }
+            Some(WrappingMode::Toroidal) => from.toroidal_distance(to, self.width, self.height),
+            None => from.distance(to),
         }
     }
 
@@ -493,7 +801,7 @@ impl<T> HexMap<T> {
     pub fn radius(&self) -> Option<i32> {
         match self.shape {
             ShapeKind::Radius { radius } => Some(radius),
-            ShapeKind::Rectangular { .. } => None,
+            ShapeKind::Bounded { .. } => None,
         }
     }
 
@@ -505,13 +813,7 @@ impl<T> HexMap<T> {
         let occupancy = self.occupancy.clone();
 
         self.data.iter().enumerate().filter_map(move |(idx, value)| {
-            if occupancy.get(idx) {
-                let q = (idx as i32) % width;
-                let r = (idx as i32) / width;
-                Some((CubeCoord::from_axial(origin_q + q, origin_r + r), value))
-            } else {
-                None
-            }
+            occupancy.get(idx).then(|| (idx_to_coord(idx, width, origin_q, origin_r), value))
         })
     }
 
@@ -523,13 +825,7 @@ impl<T> HexMap<T> {
         let occupancy = self.occupancy.clone();
 
         self.data.iter_mut().enumerate().filter_map(move |(idx, value)| {
-            if occupancy.get(idx) {
-                let q = (idx as i32) % width;
-                let r = (idx as i32) / width;
-                Some((CubeCoord::from_axial(origin_q + q, origin_r + r), value))
-            } else {
-                None
-            }
+            occupancy.get(idx).then(|| (idx_to_coord(idx, width, origin_q, origin_r), value))
         })
     }
 
@@ -550,13 +846,7 @@ impl<T> HexMap<T> {
         let occupancy = self.occupancy;
 
         self.data.into_iter().enumerate().filter_map(move |(idx, value)| {
-            if occupancy.get(idx) {
-                let q = (idx as i32) % width;
-                let r = (idx as i32) / width;
-                Some((CubeCoord::from_axial(origin_q + q, origin_r + r), value))
-            } else {
-                None
-            }
+            occupancy.get(idx).then(|| (idx_to_coord(idx, width, origin_q, origin_r), value))
         })
     }
 
@@ -654,20 +944,26 @@ impl<T> Default for HexMap<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        HexMap, HexMapConfig, WrappingMode, coords_in_range, ring, spiral,
+        EdgePolicy, HexMap, HexMapBuildError, HexMapConfig, WrappingMode, coords_in_range, ring,
+        spiral, ShapeMask,
     };
     use crate::{CubeCoord, Orientation};
 
     fn rectangular_config(width: i32, height: i32) -> HexMapConfig {
-        HexMapConfig::rectangular(width, height)
+        HexMapConfig::Rectangular {
+            width,
+            height,
+            wrapping: None,
+            edge_policy: EdgePolicy::Clamp,
+            orientation: Orientation::FlatTop,
+        }
     }
 
     fn hexagon_config(radius: i32) -> HexMapConfig {
-        HexMapConfig::hexagon(radius)
-    }
-
-    fn wrapping_rect_config(width: i32, height: i32) -> HexMapConfig {
-        HexMapConfig::wrapping_rectangular(width, height, WrappingMode::Cylindrical)
+        HexMapConfig::Hexagon {
+            radius,
+            orientation: Orientation::FlatTop,
+        }
     }
 
     #[test]
@@ -710,11 +1006,13 @@ mod tests {
 
     #[test]
     fn empty_rectangular_grid() {
-        let map: HexMap<u32> = HexMap::from_config(rectangular_config(0, 10), |_| 0);
-        assert!(map.is_empty());
+        let result: Result<HexMap<u32>, HexMapBuildError> =
+            HexMap::try_from_config(rectangular_config(0, 10), |_| 0);
+        assert!(result.is_err());
 
-        let map: HexMap<u32> = HexMap::from_config(rectangular_config(10, 0), |_| 0);
-        assert!(map.is_empty());
+        let result: Result<HexMap<u32>, HexMapBuildError> =
+            HexMap::try_from_config(rectangular_config(10, 0), |_| 0);
+        assert!(result.is_err());
     }
 
     #[test]
@@ -968,7 +1266,13 @@ mod tests {
     #[test]
     fn pointy_top_cylindrical_wraps_r_axis() {
         let map = HexMap::from_config(
-            wrapping_rect_config(3, 3).with_orientation(Orientation::PointyTop),
+            HexMapConfig::Rectangular {
+                width: 3,
+                height: 3,
+                wrapping: Some(WrappingMode::Cylindrical),
+                edge_policy: EdgePolicy::Clamp,
+                orientation: Orientation::PointyTop,
+            },
             |coord| coord.q * 10 + coord.r,
         );
 
@@ -982,7 +1286,13 @@ mod tests {
     #[test]
     fn flat_top_cylindrical_wraps_q_axis() {
         let map = HexMap::from_config(
-            wrapping_rect_config(3, 3).with_orientation(Orientation::FlatTop),
+            HexMapConfig::Rectangular {
+                width: 3,
+                height: 3,
+                wrapping: Some(WrappingMode::Cylindrical),
+                edge_policy: EdgePolicy::Clamp,
+                orientation: Orientation::FlatTop,
+            },
             |coord| coord.q * 10 + coord.r,
         );
 
@@ -999,9 +1309,69 @@ mod tests {
             width: 2,
             height: 2,
             wrapping: None,
+            edge_policy: EdgePolicy::Clamp,
             orientation: Orientation::PointyTop,
         };
         let map = HexMap::from_config(config, |_| ());
         assert_eq!(map.orientation(), Orientation::PointyTop);
+    }
+
+    #[test]
+    fn toroidal_wraps_both_axes() {
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 3,
+                height: 3,
+                wrapping: Some(WrappingMode::Toroidal),
+                edge_policy: EdgePolicy::Clamp,
+                orientation: Orientation::FlatTop,
+            },
+            |coord| coord.q * 10 + coord.r,
+        );
+
+        assert_eq!(
+            map.get(CubeCoord::from_axial(3, 3)),
+            map.get(CubeCoord::from_axial(0, 0))
+        );
+    }
+
+    #[test]
+    fn try_from_config_rejects_negative_radius() {
+        let map: Result<HexMap<()>, HexMapBuildError> =
+            HexMap::try_from_config(hexagon_config(-1), |_| ());
+        assert!(map.is_err());
+    }
+
+    #[test]
+    fn triangle_shape_has_expected_count() {
+        let map = HexMap::from_config(
+            HexMapConfig::Triangle {
+                origin_q: 0,
+                origin_r: 0,
+                side_length: 4,
+                orientation: Orientation::FlatTop,
+            },
+            |_| (),
+        );
+
+        assert_eq!(map.len(), 10);
+    }
+
+    #[test]
+    fn custom_mask_from_ascii_builds_map() {
+        let mask = ShapeMask::from_ascii(0, 0, &["##.", ".##"], '#').unwrap();
+        let map = HexMap::from_config(
+            HexMapConfig::CustomMask {
+                mask,
+                wrapping: None,
+                edge_policy: EdgePolicy::Clamp,
+                orientation: Orientation::FlatTop,
+            },
+            |_| 1,
+        );
+
+        assert_eq!(map.len(), 4);
+        assert!(map.contains(CubeCoord::from_axial(0, 0)));
+        assert!(!map.contains(CubeCoord::from_axial(2, 0)));
     }
 }

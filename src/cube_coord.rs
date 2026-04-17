@@ -116,23 +116,7 @@ impl FloatCubeCoord {
     /// the axis with the largest rounding error to maintain the cube invariant (q + r + s = 0).
     /// This ensures a valid integer cube coordinate is always returned.
     fn round(self) -> CubeCoord {
-        let mut q = self.q.round() as i32;
-        let mut r = self.r.round() as i32;
-        let mut s = self.s.round() as i32;
-
-        let q_diff = (q as f64 - self.q).abs();
-        let r_diff = (r as f64 - self.r).abs();
-        let s_diff = (s as f64 - self.s).abs();
-
-        if q_diff > r_diff && q_diff > s_diff {
-            q = -r - s;
-        } else if r_diff > s_diff {
-            r = -q - s;
-        } else {
-            s = -q - r;
-        }
-
-        CubeCoord { q, r, s }
+        CubeCoord::round_fractional(self.q, self.r, self.s)
     }
 }
 
@@ -154,6 +138,66 @@ impl CubeCoord {
 
     pub fn from_axial(q: i32, r: i32) -> Self {
         Self::new(q, r, -q - r)
+    }
+
+    /// Rounds fractional cube coordinates while preserving cube invariant.
+    pub fn round_fractional(qf: f64, rf: f64, sf: f64) -> Self {
+        let mut q = qf.round() as i32;
+        let mut r = rf.round() as i32;
+        let mut s = sf.round() as i32;
+
+        let q_diff = (q as f64 - qf).abs();
+        let r_diff = (r as f64 - rf).abs();
+        let s_diff = (s as f64 - sf).abs();
+
+        if q_diff > r_diff && q_diff > s_diff {
+            q = -r - s;
+        } else if r_diff > s_diff {
+            r = -q - s;
+        } else {
+            s = -q - r;
+        }
+
+        Self { q, r, s }
+    }
+
+    /// Returns a coordinate translated in axial components.
+    pub fn offset_axial(self, dq: i32, dr: i32) -> Self {
+        Self::from_axial(self.q + dq, self.r + dr)
+    }
+
+    /// Returns minimum hex distance across a single wrapped axis.
+    pub fn cylindrical_distance(self, other: Self, width: i32, wrap_q_axis: bool) -> i32 {
+        debug_assert!(width > 0, "width must be positive");
+
+        let mut best = self.distance(other);
+        for k in [-1, 1] {
+            let shifted = if wrap_q_axis {
+                other.offset_axial(k * width, 0)
+            } else {
+                other.offset_axial(0, k * width)
+            };
+            best = best.min(self.distance(shifted));
+        }
+        best
+    }
+
+    /// Returns minimum hex distance across two wrapped axes.
+    pub fn toroidal_distance(self, other: Self, width: i32, height: i32) -> i32 {
+        debug_assert!(width > 0, "width must be positive");
+        debug_assert!(height > 0, "height must be positive");
+
+        let mut best = self.distance(other);
+        for dq in [-1, 0, 1] {
+            for dr in [-1, 0, 1] {
+                if dq == 0 && dr == 0 {
+                    continue;
+                }
+                let shifted = other.offset_axial(dq * width, dr * height);
+                best = best.min(self.distance(shifted));
+            }
+        }
+        best
     }
 
     /// Returns the unit step vector for a primary direction (0-5).
