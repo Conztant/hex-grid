@@ -1,133 +1,13 @@
-use std::collections::HashMap;
+mod cube_coord;
+mod hex_map;
 
-/// Represents a single hex tile in cube coordinate system (q, r, s).
-/// Valid cube coordinates satisfy q + r + s = 0.
-#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Ord, PartialOrd)]
-pub struct CubeCoord {
-    pub q: i32,
-    pub r: i32,
-    pub s: i32,
-}
-
-impl CubeCoord {
-    pub fn new(q: i32, r: i32, s: i32) -> Self {
-        debug_assert_eq!(q + r + s, 0, "invalid cube coordinate");
-        Self { q, r, s }
-    }
-
-    pub fn from_axial(q: i32, r: i32) -> Self {
-        Self::new(q, r, -q - r)
-    }
-}
-
-/// A generic hex map that stores tiles of type T at cube coordinates.
-/// Coordinates are managed internally; the map supports arbitrary payloads.
-pub struct HexMap<T> {
-    tiles: HashMap<CubeCoord, T>,
-}
-
-impl<T> HexMap<T> {
-    /// Creates a new empty hex map.
-    pub fn new() -> Self {
-        Self {
-            tiles: HashMap::new(),
-        }
-    }
-
-    /// Creates a rectangular hex grid of the given width and height.
-    /// Each tile is initialized using the provided closure.
-    ///
-    /// Layout: pointy-top alignment where q represents columns and r represents rows.
-    /// - q ranges from 0 to width-1
-    /// - r ranges from 0 to height-1
-    pub fn new_rectangular<F>(width: i32, height: i32, mut init_fn: F) -> Self
-    where
-        F: FnMut(CubeCoord) -> T,
-    {
-        let mut map = Self::new();
-
-        for r in 0..height {
-            for q in 0..width {
-                let coord = CubeCoord::from_axial(q, r);
-                map.tiles.insert(coord, init_fn(coord));
-            }
-        }
-
-        map
-    }
-
-    /// Creates a hex map with all tiles within a given radius from the origin (0, 0).
-    /// Uses cube distance: max(|q|, |r|, |q+r|) <= radius
-    /// Each tile is initialized using the provided closure.
-    pub fn new_from_radius<F>(radius: i32, mut init_fn: F) -> Self
-    where
-        F: FnMut(CubeCoord) -> T,
-    {
-        if radius < 0 {
-            return Self::new();
-        }
-
-        let mut map = Self::new();
-
-        // Red Blob Games coordinate range algorithm (axial/cube range):
-        // q in [-N, N], r in [max(-N, -q-N), min(N, -q+N)]
-        for q in -radius..=radius {
-            let r_min = (-radius).max(-q - radius);
-            let r_max = radius.min(-q + radius);
-            for r in r_min..=r_max {
-                let coord = CubeCoord::from_axial(q, r);
-                map.tiles.insert(coord, init_fn(coord));
-            }
-        }
-
-        map
-    }
-
-    /// Inserts a tile at the given coordinate.
-    pub fn insert(&mut self, coord: CubeCoord, value: T) {
-        self.tiles.insert(coord, value);
-    }
-
-    /// Retrieves a reference to the tile at the given coordinate.
-    pub fn get(&self, coord: CubeCoord) -> Option<&T> {
-        self.tiles.get(&coord)
-    }
-
-    /// Retrieves a mutable reference to the tile at the given coordinate.
-    pub fn get_mut(&mut self, coord: CubeCoord) -> Option<&mut T> {
-        self.tiles.get_mut(&coord)
-    }
-
-    /// Checks if a coordinate exists in the map.
-    pub fn contains(&self, coord: CubeCoord) -> bool {
-        self.tiles.contains_key(&coord)
-    }
-
-    /// Returns the number of tiles in the map.
-    pub fn len(&self) -> usize {
-        self.tiles.len()
-    }
-
-    /// Returns true if the map is empty.
-    pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
-    /// Returns an iterator over all tiles.
-    pub fn iter(&self) -> impl Iterator<Item = (CubeCoord, &T)> {
-        self.tiles.iter().map(|(&coord, value)| (coord, value))
-    }
-}
-
-impl<T> Default for HexMap<T> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+pub use cube_coord::{CubeCoord, DIAGONAL_DIRECTIONS, DIRECTIONS};
+pub use hex_map::{HexMap, coords_in_range, ring, spiral};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn rectangular_grid_creates_correct_tile_count() {
@@ -255,5 +135,333 @@ mod tests {
         assert!(map.contains(CubeCoord::from_axial(0, -radius)));
         assert!(map.contains(CubeCoord::from_axial(radius, -radius)));
         assert!(map.contains(CubeCoord::from_axial(-radius, radius)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Arithmetic operators
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn add_coords() {
+        let a = CubeCoord::new(1, -2, 1);
+        let b = CubeCoord::new(-1, 3, -2);
+        assert_eq!(a + b, CubeCoord::new(0, 1, -1));
+    }
+
+    #[test]
+    fn sub_coords() {
+        let a = CubeCoord::new(3, -1, -2);
+        let b = CubeCoord::new(1, 0, -1);
+        assert_eq!(a - b, CubeCoord::new(2, -1, -1));
+    }
+
+    #[test]
+    fn scale_coord() {
+        let a = CubeCoord::new(1, -2, 1);
+        assert_eq!(a * 3, CubeCoord::new(3, -6, 3));
+        assert_eq!(3 * a, CubeCoord::new(3, -6, 3));
+    }
+
+    #[test]
+    fn negate_coord() {
+        let a = CubeCoord::new(1, -2, 1);
+        assert_eq!(-a, CubeCoord::new(-1, 2, -1));
+    }
+
+    // -----------------------------------------------------------------------
+    // Distance
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn distance_adjacent_is_one() {
+        let origin = CubeCoord::new(0, 0, 0);
+        for dir in 0..6 {
+            assert_eq!(origin.distance(origin.neighbor(dir)), 1);
+        }
+    }
+
+    #[test]
+    fn distance_symmetric() {
+        let a = CubeCoord::new(2, -3, 1);
+        let b = CubeCoord::new(-1, 4, -3);
+        assert_eq!(a.distance(b), b.distance(a));
+    }
+
+    #[test]
+    fn distance_to_self_is_zero() {
+        let a = CubeCoord::new(5, -2, -3);
+        assert_eq!(a.distance(a), 0);
+    }
+
+    #[test]
+    fn distance_known_values() {
+        let origin = CubeCoord::new(0, 0, 0);
+        assert_eq!(origin.distance(CubeCoord::new(3, -3, 0)), 3);
+        assert_eq!(origin.distance(CubeCoord::new(2, -1, -1)), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // Neighbors
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn neighbors_all_distance_one() {
+        let origin = CubeCoord::new(0, 0, 0);
+        for n in origin.neighbors() {
+            assert_eq!(origin.distance(n), 1);
+        }
+    }
+
+    #[test]
+    fn diagonal_neighbors_all_distance_two() {
+        let origin = CubeCoord::new(0, 0, 0);
+        for n in origin.diagonal_neighbors() {
+            assert_eq!(origin.distance(n), 2);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rotation
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn six_right_rotations_return_to_origin() {
+        let hex = CubeCoord::new(1, -2, 1);
+        let mut current = hex;
+        for _ in 0..6 {
+            current = current.rotate_right();
+        }
+        assert_eq!(current, hex);
+    }
+
+    #[test]
+    fn six_left_rotations_return_to_origin() {
+        let hex = CubeCoord::new(2, -1, -1);
+        let mut current = hex;
+        for _ in 0..6 {
+            current = current.rotate_left();
+        }
+        assert_eq!(current, hex);
+    }
+
+    #[test]
+    fn rotate_right_then_left_is_identity() {
+        let hex = CubeCoord::new(3, -1, -2);
+        assert_eq!(hex.rotate_right().rotate_left(), hex);
+    }
+
+    #[test]
+    fn rotate_around_center() {
+        let hex = CubeCoord::new(2, 0, -2);
+        let center = CubeCoord::new(1, 0, -1);
+        // Rotating the neighbor 180° (three right rotations) should give the
+        // opposite neighbor.
+        let rotated = hex
+            .rotate_right_around(center)
+            .rotate_right_around(center)
+            .rotate_right_around(center);
+        assert_eq!(rotated.distance(center), hex.distance(center));
+    }
+
+    // -----------------------------------------------------------------------
+    // Reflection
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn reflect_q_twice_is_identity() {
+        let hex = CubeCoord::new(1, -3, 2);
+        assert_eq!(hex.reflect_q().reflect_q(), hex);
+    }
+
+    #[test]
+    fn reflect_r_twice_is_identity() {
+        let hex = CubeCoord::new(1, -3, 2);
+        assert_eq!(hex.reflect_r().reflect_r(), hex);
+    }
+
+    #[test]
+    fn reflect_s_twice_is_identity() {
+        let hex = CubeCoord::new(1, -3, 2);
+        assert_eq!(hex.reflect_s().reflect_s(), hex);
+    }
+
+    #[test]
+    fn reflect_q_preserves_q() {
+        let hex = CubeCoord::new(2, -1, -1);
+        assert_eq!(hex.reflect_q().q, hex.q);
+    }
+
+    // -----------------------------------------------------------------------
+    // Line drawing
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn linedraw_endpoints() {
+        let a = CubeCoord::new(0, 0, 0);
+        let b = CubeCoord::new(4, -2, -2);
+        let line = a.linedraw(b);
+        assert_eq!(*line.first().unwrap(), a);
+        assert_eq!(*line.last().unwrap(), b);
+    }
+
+    #[test]
+    fn linedraw_length_equals_distance_plus_one() {
+        let a = CubeCoord::new(0, 0, 0);
+        let b = CubeCoord::new(3, -1, -2);
+        let line = a.linedraw(b);
+        assert_eq!(line.len(), (a.distance(b) + 1) as usize);
+    }
+
+    #[test]
+    fn linedraw_consecutive_steps_are_adjacent() {
+        let a = CubeCoord::new(0, 0, 0);
+        let b = CubeCoord::new(5, -3, -2);
+        let line = a.linedraw(b);
+        for w in line.windows(2) {
+            assert_eq!(w[0].distance(w[1]), 1);
+        }
+    }
+
+    #[test]
+    fn linedraw_same_point_returns_single_element() {
+        let a = CubeCoord::new(1, -2, 1);
+        let line = a.linedraw(a);
+        assert_eq!(line, vec![a]);
+    }
+
+    // -----------------------------------------------------------------------
+    // coords_in_range
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn coords_in_range_radius_zero_is_just_center() {
+        let center = CubeCoord::new(0, 0, 0);
+        assert_eq!(coords_in_range(center, 0), vec![center]);
+    }
+
+    #[test]
+    fn coords_in_range_count() {
+        let center = CubeCoord::new(0, 0, 0);
+        for n in 0..=4_i32 {
+            let expected = 1 + 3 * n * (n + 1);
+            assert_eq!(coords_in_range(center, n).len(), expected as usize);
+        }
+    }
+
+    #[test]
+    fn coords_in_range_all_within_distance() {
+        let center = CubeCoord::new(2, -1, -1);
+        for coord in coords_in_range(center, 3) {
+            assert!(center.distance(coord) <= 3);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // ring
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ring_radius_zero_is_center() {
+        let center = CubeCoord::new(0, 0, 0);
+        assert_eq!(ring(center, 0), vec![center]);
+    }
+
+    #[test]
+    fn ring_count_is_six_times_radius() {
+        let center = CubeCoord::new(0, 0, 0);
+        for n in 1..=5_i32 {
+            assert_eq!(ring(center, n).len(), (6 * n) as usize);
+        }
+    }
+
+    #[test]
+    fn ring_all_at_exact_distance() {
+        let center = CubeCoord::new(1, -3, 2);
+        for coord in ring(center, 3) {
+            assert_eq!(center.distance(coord), 3);
+        }
+    }
+
+    #[test]
+    fn ring_consecutive_coords_are_adjacent() {
+        let center = CubeCoord::new(0, 0, 0);
+        let r = ring(center, 4);
+        for i in 0..r.len() {
+            let next = r[(i + 1) % r.len()];
+            assert_eq!(r[i].distance(next), 1);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // spiral
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn spiral_starts_with_center() {
+        let center = CubeCoord::new(0, 0, 0);
+        let s = spiral(center, 3);
+        assert_eq!(s[0], center);
+    }
+
+    #[test]
+    fn spiral_count() {
+        let center = CubeCoord::new(0, 0, 0);
+        for n in 0..=5_i32 {
+            let expected = 1 + 3 * n * (n + 1);
+            assert_eq!(spiral(center, n).len(), expected as usize);
+        }
+    }
+
+    #[test]
+    fn spiral_no_duplicates() {
+        let center = CubeCoord::new(0, 0, 0);
+        let s = spiral(center, 3);
+        let set: HashSet<CubeCoord> = s.iter().copied().collect();
+        assert_eq!(set.len(), s.len());
+    }
+
+    // -----------------------------------------------------------------------
+    // HexMap::reachable
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn reachable_no_obstacles() {
+        let map = HexMap::new_from_radius(3, |_| ());
+        let origin = CubeCoord::new(0, 0, 0);
+        let reachable = map.reachable(origin, 2, |_| false);
+        let expected = coords_in_range(origin, 2);
+        assert_eq!(reachable.len(), expected.len());
+        for coord in expected {
+            assert!(reachable.contains(&coord));
+        }
+    }
+
+    #[test]
+    fn reachable_zero_movement_is_just_start() {
+        let map = HexMap::new_from_radius(3, |_| ());
+        let origin = CubeCoord::new(0, 0, 0);
+        let reachable = map.reachable(origin, 0, |_| false);
+        assert_eq!(reachable.len(), 1);
+        assert!(reachable.contains(&origin));
+    }
+
+    #[test]
+    fn reachable_blocked_neighbor_not_included() {
+        let map = HexMap::new_from_radius(3, |_| ());
+        let origin = CubeCoord::new(0, 0, 0);
+        let wall = CubeCoord::direction(0); // E neighbor
+        let reachable = map.reachable(origin, 1, |c| c == wall);
+        assert!(!reachable.contains(&wall));
+        // All other neighbors still reachable
+        assert_eq!(reachable.len(), 6); // origin + 5 unblocked neighbors
+    }
+
+    #[test]
+    fn reachable_respects_map_boundary() {
+        let map = HexMap::new_from_radius(1, |_| ());
+        let origin = CubeCoord::new(0, 0, 0);
+        let reachable = map.reachable(origin, 5, |_| false);
+        // With movement 5 but map radius 1, can't reach anything outside radius 1
+        assert_eq!(reachable.len(), 7);
     }
 }
