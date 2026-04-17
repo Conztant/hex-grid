@@ -541,7 +541,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::HexMap;
+    use crate::{HexMap, HexMapConfig};
 
     #[test]
     fn test_path_creation() {
@@ -595,7 +595,7 @@ mod tests {
 
     #[test]
     fn test_astar_simple() {
-        let map = HexMap::new_rectangular(5, 5, |_| ());
+        let map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| ());
         let start = CubeCoord::from_axial(0, 0);
         let goal = CubeCoord::from_axial(2, 0);
 
@@ -615,7 +615,7 @@ mod tests {
 
     #[test]
     fn test_dijkstra_simple() {
-        let map = HexMap::new_rectangular(5, 5, |_| ());
+        let map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| ());
         let start = CubeCoord::from_axial(0, 0);
 
         let distances = dijkstra(&map, start, |_| 1.0, f32::INFINITY);
@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn test_line_of_sight() {
-        let map = HexMap::new_rectangular(5, 5, |_| ());
+        let map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| ());
         let from = CubeCoord::from_axial(0, 0);
         let to = CubeCoord::from_axial(3, 0);
 
@@ -638,7 +638,7 @@ mod tests {
 
     #[test]
     fn test_line_of_sight_blocked() {
-        let mut map = HexMap::new_rectangular(5, 5, |_| false);
+        let mut map = HexMap::from_config(HexMapConfig::rectangular(5, 5), |_| false);
         let from = CubeCoord::from_axial(0, 0);
         let blocked = CubeCoord::from_axial(1, 0);
         let to = CubeCoord::from_axial(3, 0);
@@ -653,7 +653,7 @@ mod tests {
 
     #[test]
     fn test_smooth_path() {
-        let map = HexMap::new_rectangular(10, 10, |_| ());
+        let map = HexMap::from_config(HexMapConfig::rectangular(10, 10), |_| ());
         let coords = vec![
             CubeCoord::from_axial(0, 0),
             CubeCoord::from_axial(1, 0),

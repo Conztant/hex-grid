@@ -1,5 +1,12 @@
 use std::ops::{Add, Mul, Neg, Sub};
 
+/// Hex orientation used to interpret directional indexing and wrapping axis semantics.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Ord, PartialOrd)]
+pub enum Orientation {
+    FlatTop,
+    PointyTop,
+}
+
 /// Represents a single hex tile in cube coordinate system (q, r, s).
 /// Valid cube coordinates satisfy q + r + s = 0.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Ord, PartialOrd)]
@@ -23,6 +30,16 @@ pub const DIRECTIONS: [CubeCoord; 6] = [
     CubeCoord { q: 0, r: 1, s: -1 },  // 5: SE
 ];
 
+/// The 6 unit step vectors for pointy-top orientation (clockwise order).
+pub const POINTY_DIRECTIONS: [CubeCoord; 6] = [
+    CubeCoord { q: 1, r: -1, s: 0 },  // 0
+    CubeCoord { q: 0, r: -1, s: 1 },  // 1
+    CubeCoord { q: -1, r: 0, s: 1 },  // 2
+    CubeCoord { q: -1, r: 1, s: 0 },  // 3
+    CubeCoord { q: 0, r: 1, s: -1 },  // 4
+    CubeCoord { q: 1, r: 0, s: -1 },  // 5
+];
+
 /// The 6 diagonal step vectors in cube coordinates, ordered to interleave
 /// between the primary directions.
 pub const DIAGONAL_DIRECTIONS: [CubeCoord; 6] = [
@@ -33,6 +50,30 @@ pub const DIAGONAL_DIRECTIONS: [CubeCoord; 6] = [
     CubeCoord { q: -1, r: 2, s: -1 }, // 4
     CubeCoord { q: 1, r: 1, s: -2 },  // 5
 ];
+
+/// The 6 diagonal vectors for pointy-top orientation (clockwise order).
+pub const POINTY_DIAGONAL_DIRECTIONS: [CubeCoord; 6] = [
+    CubeCoord { q: 1, r: -2, s: 1 },  // 0
+    CubeCoord { q: -1, r: -1, s: 2 }, // 1
+    CubeCoord { q: -2, r: 1, s: 1 },  // 2
+    CubeCoord { q: -1, r: 2, s: -1 }, // 3
+    CubeCoord { q: 1, r: 1, s: -2 },  // 4
+    CubeCoord { q: 2, r: -1, s: -1 }, // 5
+];
+
+pub fn directions_for(orientation: Orientation) -> &'static [CubeCoord; 6] {
+    match orientation {
+        Orientation::FlatTop => &DIRECTIONS,
+        Orientation::PointyTop => &POINTY_DIRECTIONS,
+    }
+}
+
+pub fn diagonal_directions_for(orientation: Orientation) -> &'static [CubeCoord; 6] {
+    match orientation {
+        Orientation::FlatTop => &DIAGONAL_DIRECTIONS,
+        Orientation::PointyTop => &POINTY_DIAGONAL_DIRECTIONS,
+    }
+}
 
 /// Small nudge values for line rasterization to break ties in Bresenham-style line drawing.
 /// These asymmetric values ensure consistent behavior when a point lies exactly on a grid boundary.
@@ -129,6 +170,16 @@ impl CubeCoord {
         DIAGONAL_DIRECTIONS[dir]
     }
 
+    /// Returns the unit step vector for a primary direction (0-5) in a specific orientation.
+    pub fn direction_for(orientation: Orientation, dir: usize) -> Self {
+        directions_for(orientation)[dir]
+    }
+
+    /// Returns the unit step vector for a diagonal direction (0-5) in a specific orientation.
+    pub fn diagonal_direction_for(orientation: Orientation, dir: usize) -> Self {
+        diagonal_directions_for(orientation)[dir]
+    }
+
     /// Returns the neighbor of this hex in a primary direction (0-5).
     pub fn neighbor(self, dir: usize) -> Self {
         self + Self::direction(dir)
@@ -139,6 +190,16 @@ impl CubeCoord {
         self + Self::diagonal_direction(dir)
     }
 
+    /// Returns the neighbor of this hex in a primary direction (0-5) for the given orientation.
+    pub fn neighbor_for(self, orientation: Orientation, dir: usize) -> Self {
+        self + Self::direction_for(orientation, dir)
+    }
+
+    /// Returns the neighbor of this hex in a diagonal direction (0-5) for the given orientation.
+    pub fn diagonal_neighbor_for(self, orientation: Orientation, dir: usize) -> Self {
+        self + Self::diagonal_direction_for(orientation, dir)
+    }
+
     /// Returns all 6 primary neighbors.
     pub fn neighbors(self) -> [Self; 6] {
         DIRECTIONS.map(|d| self + d)
@@ -147,6 +208,16 @@ impl CubeCoord {
     /// Returns all 6 diagonal neighbors.
     pub fn diagonal_neighbors(self) -> [Self; 6] {
         DIAGONAL_DIRECTIONS.map(|d| self + d)
+    }
+
+    /// Returns all 6 primary neighbors for the given orientation.
+    pub fn neighbors_for(self, orientation: Orientation) -> [Self; 6] {
+        directions_for(orientation).map(|d| self + d)
+    }
+
+    /// Returns all 6 diagonal neighbors for the given orientation.
+    pub fn diagonal_neighbors_for(self, orientation: Orientation) -> [Self; 6] {
+        diagonal_directions_for(orientation).map(|d| self + d)
     }
 
     /// Manhattan distance on the hex grid (cube-coordinate formula).

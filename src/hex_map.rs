@@ -1,4 +1,4 @@
-use crate::CubeCoord;
+use crate::{CubeCoord, Orientation};
 
 /// Helper function that iterates over all cube coordinates within a given radius from a center.
 ///
@@ -155,8 +155,76 @@ impl BitMask {
 /// Wrapping mode for rectangular hex maps.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum WrappingMode {
-    /// Wraps on the q-axis (horizontal); r-axis (vertical) is bounded.
+    /// Cylindrical wrapping on one axis.
+    ///
+    /// Axis choice depends on map orientation:
+    /// - FlatTop: wraps q, bounded on r
+    /// - PointyTop: wraps r, bounded on q
     Cylindrical,
+}
+
+/// Full map configuration used to construct a `HexMap`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum HexMapConfig {
+    /// Axial rectangle with q in [0, width) and r in [0, height).
+    Rectangular {
+        width: i32,
+        height: i32,
+        wrapping: Option<WrappingMode>,
+        orientation: Orientation,
+    },
+    /// Hexagon centered on origin with max cube distance <= radius.
+    Hexagon {
+        radius: i32,
+        orientation: Orientation,
+    },
+}
+
+impl HexMapConfig {
+    pub fn rectangular(width: i32, height: i32) -> Self {
+        Self::Rectangular {
+            width,
+            height,
+            wrapping: None,
+            orientation: Orientation::FlatTop,
+        }
+    }
+
+    pub fn wrapping_rectangular(width: i32, height: i32, wrapping: WrappingMode) -> Self {
+        Self::Rectangular {
+            width,
+            height,
+            wrapping: Some(wrapping),
+            orientation: Orientation::FlatTop,
+        }
+    }
+
+    pub fn hexagon(radius: i32) -> Self {
+        Self::Hexagon {
+            radius,
+            orientation: Orientation::FlatTop,
+        }
+    }
+
+    pub fn with_orientation(mut self, orientation: Orientation) -> Self {
+        match &mut self {
+            Self::Rectangular {
+                orientation: slot, ..
+            }
+            | Self::Hexagon {
+                orientation: slot, ..
+            } => {
+                *slot = orientation;
+            }
+        }
+        self
+    }
+}
+
+impl Default for HexMapConfig {
+    fn default() -> Self {
+        Self::rectangular(0, 0)
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -176,6 +244,7 @@ pub struct HexMap<T> {
     origin_r: i32,
     width: i32,
     height: i32,
+    orientation: Orientation,
     shape: ShapeKind,
     occupancy: BitMask,
     active_len: usize,
@@ -183,13 +252,13 @@ pub struct HexMap<T> {
 }
 
 impl<T> HexMap<T> {
-    /// Creates an empty map with no active cells.
-    pub fn new() -> Self {
+    fn empty(orientation: Orientation) -> Self {
         Self {
             origin_q: 0,
             origin_r: 0,
             width: 0,
             height: 0,
+            orientation,
             shape: ShapeKind::Rectangular { wrapping: None },
             occupancy: BitMask::new_empty(0),
             active_len: 0,
@@ -197,42 +266,37 @@ impl<T> HexMap<T> {
         }
     }
 
-    /// Creates a rectangular hex grid of the given width and height.
-    /// Each tile is initialized using the provided closure.
-    ///
-    /// Uses an axial coordinate rectangle with q in [0, width) and
-    /// r in [0, height), inserted in row-major order by r then q.
-    pub fn new_rectangular<F>(width: i32, height: i32, mut init_fn: F) -> Self
+    /// Creates a map from a complete configuration.
+    pub fn from_config<F>(config: HexMapConfig, mut init_fn: F) -> Self
     where
         F: FnMut(CubeCoord) -> T,
     {
-        Self::new_rectangular_with_wrapping(width, height, None, &mut init_fn)
+        match config {
+            HexMapConfig::Rectangular {
+                width,
+                height,
+                wrapping,
+                orientation,
+            } => Self::build_rectangular(width, height, wrapping, orientation, &mut init_fn),
+            HexMapConfig::Hexagon {
+                radius,
+                orientation,
+            } => Self::build_hexagon(radius, orientation, &mut init_fn),
+        }
     }
 
-    /// Creates a rectangular map with cylindrical wrapping.
-    pub fn new_wrapping_rectangular<F>(
-        width: i32,
-        height: i32,
-        wrapping: WrappingMode,
-        mut init_fn: F,
-    ) -> Self
-    where
-        F: FnMut(CubeCoord) -> T,
-    {
-        Self::new_rectangular_with_wrapping(width, height, Some(wrapping), &mut init_fn)
-    }
-
-    fn new_rectangular_with_wrapping<F>(
+    fn build_rectangular<F>(
         width: i32,
         height: i32,
         wrapping: Option<WrappingMode>,
+        orientation: Orientation,
         init_fn: &mut F,
     ) -> Self
     where
         F: FnMut(CubeCoord) -> T,
     {
         if width <= 0 || height <= 0 {
-            return Self::new();
+            return Self::empty(orientation);
         }
 
         let capacity = (width * height) as usize;
@@ -250,6 +314,7 @@ impl<T> HexMap<T> {
             origin_r: 0,
             width,
             height,
+            orientation,
             shape: ShapeKind::Rectangular { wrapping },
             occupancy: BitMask::new_filled(capacity),
             active_len: capacity,
@@ -257,16 +322,12 @@ impl<T> HexMap<T> {
         }
     }
 
-    /// Creates a hex map with all tiles within a given radius from the origin.
-    ///
-    /// Uses cube distance metric max(|q|, |r|, |s|) <= radius.
-    /// Each tile is initialized using the provided closure.
-    pub fn new_from_radius<F>(radius: i32, mut init_fn: F) -> Self
+    fn build_hexagon<F>(radius: i32, orientation: Orientation, mut init_fn: F) -> Self
     where
         F: FnMut(CubeCoord) -> T,
     {
         if radius < 0 {
-            return Self::new();
+            return Self::empty(orientation);
         }
 
         let width = 2 * radius + 1;
@@ -298,6 +359,7 @@ impl<T> HexMap<T> {
             origin_r,
             width,
             height,
+            orientation,
             shape: ShapeKind::Radius { radius },
             occupancy,
             active_len,
@@ -305,8 +367,8 @@ impl<T> HexMap<T> {
         }
     }
 
-    fn wrap_q(width: i32, q: i32) -> i32 {
-        q.rem_euclid(width)
+    fn wrap_axis(span: i32, v: i32) -> i32 {
+        v.rem_euclid(span)
     }
 
     fn index_for_coord(&self, coord: CubeCoord) -> Option<usize> {
@@ -314,17 +376,25 @@ impl<T> HexMap<T> {
             return None;
         }
 
-        let local_r = coord.r - self.origin_r;
-        if local_r < 0 || local_r >= self.height {
-            return None;
-        }
-
         let mut local_q = coord.q - self.origin_q;
+        let mut local_r = coord.r - self.origin_r;
+
         if let ShapeKind::Rectangular {
             wrapping: Some(WrappingMode::Cylindrical),
         } = self.shape
         {
-            local_q = Self::wrap_q(self.width, local_q);
+            match self.orientation {
+                Orientation::FlatTop => {
+                    local_q = Self::wrap_axis(self.width, local_q);
+                }
+                Orientation::PointyTop => {
+                    local_r = Self::wrap_axis(self.height, local_r);
+                }
+            }
+        }
+
+        if local_r < 0 || local_r >= self.height {
+            return None;
         }
 
         if local_q < 0 || local_q >= self.width {
@@ -386,9 +456,14 @@ impl<T> HexMap<T> {
 
     /// Returns an iterator of valid neighbors (that exist in the map) for a given coordinate.
     pub fn valid_neighbors(&self, coord: CubeCoord) -> impl Iterator<Item = CubeCoord> + '_ {
-        coord.neighbors()
+        coord
+            .neighbors_for(self.orientation)
             .into_iter()
             .filter(move |&neighbor| self.contains(neighbor))
+    }
+
+    pub fn orientation(&self) -> Orientation {
+        self.orientation
     }
 
     /// Returns the map dimensions of the internal bounds rectangle.
@@ -570,125 +645,40 @@ impl<T> HexMap<T> {
     }
 }
 
-/// Compatibility wrapper for wrapped rectangular maps.
-///
-/// This is now a thin facade over the same dense `HexMap` storage format.
-pub struct WrappingRectangularMap<T> {
-    inner: HexMap<T>,
-}
-
-impl<T> WrappingRectangularMap<T> {
-    /// Creates a new rectangular hex map with the given dimensions and wrapping mode.
-    pub fn new_rectangular<F>(
-        width: i32,
-        height: i32,
-        wrapping: WrappingMode,
-        init_fn: F,
-    ) -> Self
-    where
-        F: FnMut(CubeCoord) -> T,
-    {
-        Self {
-            inner: HexMap::new_wrapping_rectangular(width, height, wrapping, init_fn),
-        }
-    }
-
-    /// Retrieves a reference to the tile at the given coordinate.
-    pub fn get(&self, coord: CubeCoord) -> Option<&T> {
-        self.inner.get(coord)
-    }
-
-    /// Retrieves a mutable reference to the tile at the given coordinate.
-    pub fn get_mut(&mut self, coord: CubeCoord) -> Option<&mut T> {
-        self.inner.get_mut(coord)
-    }
-
-    /// Inserts a tile at the given coordinate.
-    pub fn insert(&mut self, coord: CubeCoord, value: T) {
-        self.inner.insert(coord, value);
-    }
-
-    /// Checks if a coordinate exists in the map.
-    pub fn contains(&self, coord: CubeCoord) -> bool {
-        self.inner.contains(coord)
-    }
-
-    /// Returns the width and height of the map bounds.
-    pub fn dimensions(&self) -> (i32, i32) {
-        self.inner.dimensions()
-    }
-
-    /// Returns the number of active tiles in the map.
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns true if the map is empty.
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
-    /// Returns the wrapping mode.
-    pub fn wrapping_mode(&self) -> WrappingMode {
-        self.inner.wrapping_mode().unwrap_or(WrappingMode::Cylindrical)
-    }
-
-    /// Returns an iterator over all active tiles as (coordinate, tile reference).
-    pub fn iter(&self) -> impl Iterator<Item = (CubeCoord, &T)> {
-        self.inner.iter()
-    }
-
-    /// Returns a mutable iterator over all active tiles as (coordinate, tile reference).
-    pub fn iter_mut(&mut self) -> impl Iterator<Item = (CubeCoord, &mut T)> {
-        self.inner.iter_mut()
-    }
-
-    /// Returns an iterator over mutable references to all active tile values.
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.inner.values_mut()
-    }
-
-    /// Applies a function to every active tile in the map.
-    pub fn apply<F>(&mut self, f: F)
-    where
-        F: FnMut(&mut T),
-    {
-        self.inner.apply(f);
-    }
-
-    /// Returns a reference to the underlying data vector.
-    pub fn as_slice(&self) -> &[T] {
-        self.inner.as_slice()
-    }
-
-    /// Returns a mutable reference to the underlying data vector.
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.inner.as_mut_slice()
-    }
-}
-
 impl<T> Default for HexMap<T> {
     fn default() -> Self {
-        Self::new()
+        Self::empty(Orientation::FlatTop)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HexMap, WrappingMode, WrappingRectangularMap, coords_in_range, ring, spiral,
+        HexMap, HexMapConfig, WrappingMode, coords_in_range, ring, spiral,
     };
-    use crate::CubeCoord;
+    use crate::{CubeCoord, Orientation};
+
+    fn rectangular_config(width: i32, height: i32) -> HexMapConfig {
+        HexMapConfig::rectangular(width, height)
+    }
+
+    fn hexagon_config(radius: i32) -> HexMapConfig {
+        HexMapConfig::hexagon(radius)
+    }
+
+    fn wrapping_rect_config(width: i32, height: i32) -> HexMapConfig {
+        HexMapConfig::wrapping_rectangular(width, height, WrappingMode::Cylindrical)
+    }
 
     #[test]
     fn rectangular_grid_creates_correct_tile_count() {
-        let map = HexMap::new_rectangular(10, 8, |_| ());
+        let map = HexMap::from_config(rectangular_config(10, 8), |_| ());
         assert_eq!(map.len(), 80);
     }
 
     #[test]
     fn rectangular_grid_coordinates_are_correct() {
-        let map = HexMap::new_rectangular(3, 2, |coord| coord);
+        let map = HexMap::from_config(rectangular_config(3, 2), |coord| coord);
 
         assert!(map.contains(CubeCoord::from_axial(0, 0)));
         assert!(map.contains(CubeCoord::from_axial(2, 0)));
@@ -701,7 +691,7 @@ mod tests {
 
     #[test]
     fn rectangular_grid_with_value_payload() {
-        let map = HexMap::new_rectangular(2, 2, |coord| coord.q + coord.r);
+        let map = HexMap::from_config(rectangular_config(2, 2), |coord| coord.q + coord.r);
 
         assert_eq!(map.get(CubeCoord::from_axial(0, 0)), Some(&0));
         assert_eq!(map.get(CubeCoord::from_axial(1, 0)), Some(&1));
@@ -711,7 +701,7 @@ mod tests {
 
     #[test]
     fn insert_and_get_tiles() {
-        let mut map = HexMap::new_rectangular(8, 8, |_| "initial");
+        let mut map = HexMap::from_config(rectangular_config(8, 8), |_| "initial");
         let coord = CubeCoord::from_axial(5, 3);
 
         map.insert(coord, "terrain");
@@ -720,17 +710,17 @@ mod tests {
 
     #[test]
     fn empty_rectangular_grid() {
-        let map: HexMap<u32> = HexMap::new_rectangular(0, 10, |_| 0);
+        let map: HexMap<u32> = HexMap::from_config(rectangular_config(0, 10), |_| 0);
         assert!(map.is_empty());
 
-        let map: HexMap<u32> = HexMap::new_rectangular(10, 0, |_| 0);
+        let map: HexMap<u32> = HexMap::from_config(rectangular_config(10, 0), |_| 0);
         assert!(map.is_empty());
     }
 
     #[test]
     fn deterministic_generation() {
-        let map1 = HexMap::new_rectangular(5, 5, |coord| coord.q * 10 + coord.r);
-        let map2 = HexMap::new_rectangular(5, 5, |coord| coord.q * 10 + coord.r);
+        let map1 = HexMap::from_config(rectangular_config(5, 5), |coord| coord.q * 10 + coord.r);
+        let map2 = HexMap::from_config(rectangular_config(5, 5), |coord| coord.q * 10 + coord.r);
 
         for q in 0..5 {
             for r in 0..5 {
@@ -742,19 +732,19 @@ mod tests {
 
     #[test]
     fn hex_radius_creates_correct_tile_count() {
-        let map = HexMap::new_from_radius(0, |_| ());
+        let map = HexMap::from_config(hexagon_config(0), |_| ());
         assert_eq!(map.len(), 1);
 
-        let map = HexMap::new_from_radius(1, |_| ());
+        let map = HexMap::from_config(hexagon_config(1), |_| ());
         assert_eq!(map.len(), 7);
 
-        let map = HexMap::new_from_radius(2, |_| ());
+        let map = HexMap::from_config(hexagon_config(2), |_| ());
         assert_eq!(map.len(), 19);
     }
 
     #[test]
     fn hex_radius_coordinates_are_correct() {
-        let map = HexMap::new_from_radius(2, |coord| coord);
+        let map = HexMap::from_config(hexagon_config(2), |coord| coord);
 
         assert!(map.contains(CubeCoord::from_axial(0, 0)));
         assert!(map.contains(CubeCoord::from_axial(2, 0)));
@@ -771,7 +761,7 @@ mod tests {
 
     #[test]
     fn hex_radius_with_value_payload() {
-        let map = HexMap::new_from_radius(1, |coord| coord.q + coord.r);
+        let map = HexMap::from_config(hexagon_config(1), |coord| coord.q + coord.r);
 
         assert_eq!(map.get(CubeCoord::from_axial(0, 0)), Some(&0));
         assert_eq!(map.get(CubeCoord::from_axial(1, 0)), Some(&1));
@@ -784,7 +774,7 @@ mod tests {
 
     #[test]
     fn hex_radius_zero() {
-        let map: HexMap<u32> = HexMap::new_from_radius(0, |_| 42);
+        let map: HexMap<u32> = HexMap::from_config(hexagon_config(0), |_| 42);
         assert_eq!(map.len(), 1);
         assert!(map.contains(CubeCoord::from_axial(0, 0)));
         assert_eq!(map.get(CubeCoord::from_axial(0, 0)), Some(&42));
@@ -793,7 +783,7 @@ mod tests {
     #[test]
     fn hex_radius_three_has_all_six_outer_corners() {
         let radius = 3;
-        let map = HexMap::new_from_radius(radius, |_| ());
+        let map = HexMap::from_config(hexagon_config(radius), |_| ());
 
         assert!(map.contains(CubeCoord::from_axial(radius, 0)));
         assert!(map.contains(CubeCoord::from_axial(-radius, 0)));
@@ -886,7 +876,7 @@ mod tests {
 
     #[test]
     fn reachable_no_obstacles() {
-        let map = HexMap::new_from_radius(3, |_| ());
+        let map = HexMap::from_config(hexagon_config(3), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable(origin, 2, |_| false);
         let expected = coords_in_range(origin, 2);
@@ -898,7 +888,7 @@ mod tests {
 
     #[test]
     fn reachable_zero_movement_is_just_start() {
-        let map = HexMap::new_from_radius(3, |_| ());
+        let map = HexMap::from_config(hexagon_config(3), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable(origin, 0, |_| false);
         assert_eq!(reachable.len(), 1);
@@ -907,7 +897,7 @@ mod tests {
 
     #[test]
     fn reachable_blocked_neighbor_not_included() {
-        let map = HexMap::new_from_radius(3, |_| ());
+        let map = HexMap::from_config(hexagon_config(3), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let wall = CubeCoord::direction(0);
         let reachable = map.reachable(origin, 1, |c| c == wall);
@@ -917,7 +907,7 @@ mod tests {
 
     #[test]
     fn reachable_respects_map_boundary() {
-        let map = HexMap::new_from_radius(1, |_| ());
+        let map = HexMap::from_config(hexagon_config(1), |_| ());
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable(origin, 5, |_| false);
         assert_eq!(reachable.len(), 7);
@@ -925,7 +915,7 @@ mod tests {
 
     #[test]
     fn hexmap_iter_mut_modifies_all_tiles() {
-        let mut map = HexMap::new_rectangular(3, 3, |_| 0);
+        let mut map = HexMap::from_config(rectangular_config(3, 3), |_| 0);
 
         for (_, tile) in map.iter_mut() {
             *tile = 42;
@@ -938,7 +928,7 @@ mod tests {
 
     #[test]
     fn hexmap_values_mut_works() {
-        let mut map = HexMap::new_rectangular(2, 2, |_| 1);
+        let mut map = HexMap::from_config(rectangular_config(2, 2), |_| 1);
 
         for val in map.values_mut() {
             *val += 10;
@@ -951,14 +941,14 @@ mod tests {
 
     #[test]
     fn hexmap_into_iter_consumes() {
-        let map = HexMap::new_rectangular(2, 2, |coord| coord.q + coord.r);
+        let map = HexMap::from_config(rectangular_config(2, 2), |coord| coord.q + coord.r);
         let results: Vec<_> = map.into_iter().collect();
         assert_eq!(results.len(), 4);
     }
 
     #[test]
     fn hexmap_apply() {
-        let mut map = HexMap::new_rectangular(2, 2, |_| 5);
+        let mut map = HexMap::from_config(rectangular_config(2, 2), |_| 5);
         map.apply(|tile| *tile *= 2);
 
         for (_, tile) in map.iter() {
@@ -968,7 +958,7 @@ mod tests {
 
     #[test]
     fn hexmap_filter_map() {
-        let map = HexMap::new_rectangular(3, 3, |coord| coord.q + coord.r);
+        let map = HexMap::from_config(rectangular_config(3, 3), |coord| coord.q + coord.r);
         let filtered = map.filter_map(|_, &val| if val > 2 { Some(val * 10) } else { None });
 
         assert!(!filtered.is_empty());
@@ -976,94 +966,42 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_rect_map_creation() {
-        let map = WrappingRectangularMap::new_rectangular(5, 4, WrappingMode::Cylindrical, |_| 0);
-        assert_eq!(map.len(), 20);
-        let (w, h) = map.dimensions();
-        assert_eq!(w, 5);
-        assert_eq!(h, 4);
+    fn pointy_top_cylindrical_wraps_r_axis() {
+        let map = HexMap::from_config(
+            wrapping_rect_config(3, 3).with_orientation(Orientation::PointyTop),
+            |coord| coord.q * 10 + coord.r,
+        );
+
+        assert!(map.contains(CubeCoord::from_axial(1, 3)));
+        assert_eq!(
+            map.get(CubeCoord::from_axial(1, 3)),
+            map.get(CubeCoord::from_axial(1, 0))
+        );
     }
 
     #[test]
-    fn wrapping_rect_map_basic_access() {
-        let mut map =
-            WrappingRectangularMap::new_rectangular(3, 3, WrappingMode::Cylindrical, |coord| {
-                coord.q + coord.r
-            });
+    fn flat_top_cylindrical_wraps_q_axis() {
+        let map = HexMap::from_config(
+            wrapping_rect_config(3, 3).with_orientation(Orientation::FlatTop),
+            |coord| coord.q * 10 + coord.r,
+        );
 
-        let coord = CubeCoord::from_axial(1, 1);
-        assert_eq!(map.get(coord), Some(&2));
-
-        map.insert(coord, 99);
-        assert_eq!(map.get(coord), Some(&99));
+        assert!(map.contains(CubeCoord::from_axial(3, 1)));
+        assert_eq!(
+            map.get(CubeCoord::from_axial(3, 1)),
+            map.get(CubeCoord::from_axial(0, 1))
+        );
     }
 
     #[test]
-    fn wrapping_rect_map_wrapping_horizontal() {
-        let map =
-            WrappingRectangularMap::new_rectangular(5, 3, WrappingMode::Cylindrical, |coord| {
-                coord.q * 1000 + coord.r
-            });
-
-        assert!(map.contains(CubeCoord::from_axial(0, 1)));
-
-        let wrapped = CubeCoord::from_axial(5, 1);
-        assert!(map.contains(wrapped));
-        assert_eq!(map.get(wrapped), map.get(CubeCoord::from_axial(0, 1)));
-    }
-
-    #[test]
-    fn wrapping_rect_map_no_wrapping_vertical() {
-        let map = WrappingRectangularMap::new_rectangular(5, 3, WrappingMode::Cylindrical, |_| ());
-
-        assert!(!map.contains(CubeCoord::from_axial(0, 3)));
-        assert!(!map.contains(CubeCoord::from_axial(0, 4)));
-        assert!(!map.contains(CubeCoord::from_axial(0, -1)));
-    }
-
-    #[test]
-    fn wrapping_rect_map_negative_wrap() {
-        let map =
-            WrappingRectangularMap::new_rectangular(5, 3, WrappingMode::Cylindrical, |coord| {
-                coord.q * 10 + coord.r
-            });
-
-        let neg = CubeCoord::from_axial(-1, 0);
-        let pos = CubeCoord::from_axial(4, 0);
-        assert!(map.contains(neg));
-        assert_eq!(map.get(neg), map.get(pos));
-    }
-
-    #[test]
-    fn wrapping_rect_map_iter() {
-        let map =
-            WrappingRectangularMap::new_rectangular(3, 2, WrappingMode::Cylindrical, |coord| {
-                coord.q + coord.r
-            });
-
-        let count = map.iter().count();
-        assert_eq!(count, 6);
-    }
-
-    #[test]
-    fn wrapping_rect_map_iter_mut() {
-        let mut map = WrappingRectangularMap::new_rectangular(2, 2, WrappingMode::Cylindrical, |_| 0);
-
-        for (_, tile) in map.iter_mut() {
-            *tile = 5;
-        }
-
-        for (_, val) in map.iter() {
-            assert_eq!(*val, 5);
-        }
-    }
-
-    #[test]
-    fn wrapping_rect_map_apply() {
-        let mut map = WrappingRectangularMap::new_rectangular(3, 3, WrappingMode::Cylindrical, |_| 1);
-
-        map.apply(|t| *t *= 3);
-        assert_eq!(map.get(CubeCoord::from_axial(0, 0)), Some(&3));
-        assert_eq!(map.get(CubeCoord::from_axial(2, 2)), Some(&3));
+    fn map_reports_orientation_from_config() {
+        let config = HexMapConfig::Rectangular {
+            width: 2,
+            height: 2,
+            wrapping: None,
+            orientation: Orientation::PointyTop,
+        };
+        let map = HexMap::from_config(config, |_| ());
+        assert_eq!(map.orientation(), Orientation::PointyTop);
     }
 }
