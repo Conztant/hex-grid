@@ -4,6 +4,22 @@ use std::ops::Index;
 
 use crate::{CubeCoord, HexMap};
 
+fn normalized_step_cost(cost: f32) -> Option<f32> {
+    if cost.is_finite() && cost >= 0.0 {
+        Some(cost)
+    } else {
+        None
+    }
+}
+
+fn normalized_heuristic(heuristic: f32) -> f32 {
+    if heuristic.is_finite() && heuristic >= 0.0 {
+        heuristic
+    } else {
+        0.0
+    }
+}
+
 /// Trait for tile payloads that carry movement cost information.
 pub trait TileMovementCost {
     fn movement_cost(&self) -> f32;
@@ -267,6 +283,10 @@ fn reconstruct_path(
 ///   - `|coord.distance(goal)| as f32` for admissible heuristic on uniform-cost grids
 ///   - `0.0` for Dijkstra's algorithm (degenerate A*)
 ///
+/// Invalid callback outputs are handled defensively:
+/// - `cost_fn`: negative, `NaN`, and non-finite values are treated as impassable.
+/// - `heuristic_fn`: negative, `NaN`, and non-finite values are clamped to `0.0`.
+///
 /// # Returns
 /// Some(Path) if a path exists, None otherwise.
 ///
@@ -302,7 +322,7 @@ where
         coord: start,
         idx: start_idx,
         g_cost: 0.0,
-        f_cost: heuristic_fn(start),
+        f_cost: normalized_heuristic(heuristic_fn(start)),
     });
     g_costs[start_idx] = 0.0;
 
@@ -332,12 +352,14 @@ where
                 continue;
             }
 
-            let neighbor_cost = cost_fn(neighbor);
-            if neighbor_cost.is_infinite() {
+            let Some(neighbor_cost) = normalized_step_cost(cost_fn(neighbor)) else {
                 continue; // Impassable
-            }
+            };
 
             let tentative_g = g_cost + neighbor_cost;
+            if !tentative_g.is_finite() {
+                continue;
+            }
 
             if tentative_g >= g_costs[neighbor_idx] {
                 continue;
@@ -350,7 +372,7 @@ where
                 coord: neighbor,
                 idx: neighbor_idx,
                 g_cost: tentative_g,
-                f_cost: tentative_g + heuristic_fn(neighbor),
+                f_cost: tentative_g + normalized_heuristic(heuristic_fn(neighbor)),
             });
         }
     }
@@ -366,6 +388,10 @@ where
 /// * `cost_fn` - Function that returns the cost to enter a tile (or f32::INFINITY for impassable)
 /// * `max_cost` - Maximum cumulative cost to explore (stops if exceeded)
 ///
+/// Invalid callback inputs are handled defensively:
+/// - `cost_fn`: negative, `NaN`, and non-finite values are treated as impassable.
+/// - `max_cost`: `NaN` or negative values return an empty map.
+///
 /// # Returns
 /// A dense distance map where keys are coordinates and values are
 /// `(distance, previous_coord)` tuples.
@@ -379,6 +405,10 @@ pub fn dijkstra<T, F>(
 where
     F: Fn(CubeCoord) -> f32,
 {
+    if max_cost.is_nan() || max_cost < 0.0 {
+        return DistanceMap::default();
+    }
+
     let Some(start_idx) = map.storage_index(start) else {
         return DistanceMap::default();
     };
@@ -416,12 +446,14 @@ where
                 continue;
             };
 
-            let neighbor_cost = cost_fn(neighbor);
-            if neighbor_cost.is_infinite() {
+            let Some(neighbor_cost) = normalized_step_cost(cost_fn(neighbor)) else {
                 continue; // Impassable
-            }
+            };
 
             let new_dist = g_cost + neighbor_cost;
+            if !new_dist.is_finite() {
+                continue;
+            }
 
             if new_dist > max_cost {
                 continue;
@@ -493,12 +525,32 @@ where
         return false;
     }
 
-    let line = from.linedraw(to);
-    for &coord in line
-        .iter()
-        .skip(1)
-        .take(line.len().saturating_sub(2))
-    {
+    // Avoid allocating the full line vector on every LOS check.
+    let n = from.distance(to);
+    if n <= 1 {
+        return true;
+    }
+
+    const LINEDRAW_NUDGE_Q: f64 = 1e-6;
+    const LINEDRAW_NUDGE_R: f64 = 2e-6;
+    const LINEDRAW_NUDGE_S: f64 = -3e-6;
+
+    let aq = from.q as f64 + LINEDRAW_NUDGE_Q;
+    let ar = from.r as f64 + LINEDRAW_NUDGE_R;
+    let as_ = from.s as f64 + LINEDRAW_NUDGE_S;
+
+    let bq = to.q as f64;
+    let br = to.r as f64;
+    let bs = to.s as f64;
+
+    let step = 1.0 / n as f64;
+    for i in 1..n {
+        let t = step * i as f64;
+        let coord = CubeCoord::round_fractional(
+            aq + (bq - aq) * t,
+            ar + (br - ar) * t,
+            as_ + (bs - as_) * t,
+        );
         if blocked_fn(coord) {
             return false;
         }
@@ -572,7 +624,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EdgePolicy, HexMap, HexMapConfig};
+    use crate::{HexMap, HexMapConfig};
 
     #[test]
     fn test_path_creation() {
@@ -631,7 +683,6 @@ mod tests {
                 width: 5,
                 height: 5,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: crate::Orientation::FlatTop,
             },
             |_| (),
@@ -660,7 +711,6 @@ mod tests {
                 width: 5,
                 height: 5,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: crate::Orientation::FlatTop,
             },
             |_| (),
@@ -675,6 +725,87 @@ mod tests {
         assert_eq!(distances[CubeCoord::from_axial(1, 0)].cost, 1.0); // 1 step away
     }
 
+    #[test]
+    fn test_astar_ignores_invalid_costs_and_heuristics() {
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
+        let start = CubeCoord::from_axial(0, 0);
+        let goal = CubeCoord::from_axial(2, 0);
+
+        let path = astar(
+            &map,
+            start,
+            goal,
+            |coord| {
+                if coord == CubeCoord::from_axial(1, 0) {
+                    f32::NAN
+                } else {
+                    1.0
+                }
+            },
+            |_| f32::INFINITY,
+        );
+
+        assert!(path.is_some());
+        let p = path.unwrap();
+        assert_eq!(p.coords.first(), Some(&start));
+        assert_eq!(p.coords.last(), Some(&goal));
+    }
+
+    #[test]
+    fn test_dijkstra_ignores_invalid_step_costs() {
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
+        let start = CubeCoord::from_axial(0, 0);
+
+        let distances = dijkstra(
+            &map,
+            start,
+            |coord| {
+                if coord == CubeCoord::from_axial(1, 0) {
+                    -1.0
+                } else {
+                    1.0
+                }
+            },
+            2.0,
+        );
+
+        assert!(distances.get(start).is_some());
+        assert!(distances.get(CubeCoord::from_axial(1, 0)).is_none());
+    }
+
+    #[test]
+    fn test_dijkstra_nan_max_cost_returns_empty() {
+        let map = HexMap::from_config(
+            HexMapConfig::Rectangular {
+                width: 5,
+                height: 5,
+                wrapping: None,
+                orientation: crate::Orientation::FlatTop,
+            },
+            |_| (),
+        );
+        let start = CubeCoord::from_axial(0, 0);
+
+        let distances = dijkstra(&map, start, |_| 1.0, f32::NAN);
+        assert!(distances.is_empty());
+    }
+
 
 
     #[test]
@@ -684,7 +815,6 @@ mod tests {
                 width: 5,
                 height: 5,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: crate::Orientation::FlatTop,
             },
             |_| (),
@@ -703,7 +833,6 @@ mod tests {
                 width: 5,
                 height: 5,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: crate::Orientation::FlatTop,
             },
             |_| false,
@@ -727,7 +856,6 @@ mod tests {
                 width: 10,
                 height: 10,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: crate::Orientation::FlatTop,
             },
             |_| (),

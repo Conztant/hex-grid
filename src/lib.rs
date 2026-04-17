@@ -7,8 +7,9 @@ pub mod pathfinding;
 pub use cube_coord::{CubeCoord, Orientation, DIAGONAL_DIRECTIONS, DIRECTIONS};
 pub use fov::visible_tiles;
 pub use hex_map::{
-    EdgePolicy, HexMap, HexMapBuildError, HexMapConfig, ShapeMask, WrappingMode, coords_in_range,
-    ring, spiral,
+    CoordsInRangeIter, HexMap, HexMapBuildError, HexMapConfig, RingIter, ShapeMask,
+    SpiralIter, WrappingMode, coords_in_range, coords_in_range_iter, ring, ring_iter,
+    spiral, spiral_iter,
 };
 pub use layout::{HexLayout, PixelCoord};
 pub use pathfinding::{
@@ -28,7 +29,6 @@ mod tests {
                 width: 10,
                 height: 10,
                 wrapping: Some(WrappingMode::Cylindrical),
-                edge_policy: EdgePolicy::Clamp,
                 orientation: Orientation::FlatTop,
             },
             |_| 0,
@@ -43,7 +43,6 @@ mod tests {
                     width: 10,
                     height: 10,
                     wrapping: None,
-                    edge_policy: EdgePolicy::Clamp,
                     orientation: Orientation::FlatTop,
                 },
                 |_| (),

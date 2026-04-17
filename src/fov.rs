@@ -21,16 +21,14 @@ where
 
     coords_in_range(origin, radius)
         .into_iter()
-        .filter(|&coord| {
-            map.contains(coord) && has_line_of_sight(map, origin, coord, &blocks_vision)
-        })
+        .filter(|&coord| has_line_of_sight(map, origin, coord, &blocks_vision))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EdgePolicy, HexMapConfig, Orientation};
+    use crate::{HexMapConfig, Orientation};
 
     #[test]
     fn visible_tiles_include_origin() {
@@ -39,7 +37,6 @@ mod tests {
                 width: 7,
                 height: 7,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: Orientation::FlatTop,
             },
             |_| false,

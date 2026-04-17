@@ -1,35 +1,220 @@
 use crate::{CubeCoord, Orientation};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
-/// Helper function that iterates over all cube coordinates within a given radius from a center.
-///
-/// Uses the constraint max(|q|, |r|, |s|) <= radius to define the reachable region.
-/// Calls the provided closure for each coordinate in the region.
-///
-/// # Algorithm
-/// Iterates q from -radius to +radius, and for each q, determines the valid r range
-/// such that the cube invariant and radius constraint are satisfied.
-fn for_each_coord_in_radius(center: CubeCoord, radius: i32, mut f: impl FnMut(CubeCoord)) {
-    for q in -radius..=radius {
-        let r_min = (-radius).max(-q - radius);
+/// Iterator over all coordinates within `radius` of `center` (inclusive).
+pub struct CoordsInRangeIter {
+    center: CubeCoord,
+    radius: i32,
+    q: i32,
+    r: i32,
+    r_max: i32,
+    done: bool,
+}
+
+impl CoordsInRangeIter {
+    fn new(center: CubeCoord, radius: i32) -> Self {
+        if radius < 0 {
+            return Self {
+                center,
+                radius,
+                q: 0,
+                r: 0,
+                r_max: 0,
+                done: true,
+            };
+        }
+
+        let q = -radius;
+        let r = (-radius).max(-q - radius);
         let r_max = radius.min(-q + radius);
-        for r in r_min..=r_max {
-            f(center + CubeCoord::from_axial(q, r));
+
+        Self {
+            center,
+            radius,
+            q,
+            r,
+            r_max,
+            done: false,
         }
     }
+}
+
+impl Iterator for CoordsInRangeIter {
+    type Item = CubeCoord;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+
+        loop {
+            if self.q > self.radius {
+                self.done = true;
+                return None;
+            }
+
+            if self.r <= self.r_max {
+                let coord = self.center + CubeCoord::from_axial(self.q, self.r);
+                self.r += 1;
+                return Some(coord);
+            }
+
+            self.q += 1;
+            if self.q > self.radius {
+                self.done = true;
+                return None;
+            }
+
+            self.r = (-self.radius).max(-self.q - self.radius);
+            self.r_max = self.radius.min(-self.q + self.radius);
+        }
+    }
+}
+
+/// Iterator over the hexes at exactly `radius` from `center`.
+pub struct RingIter {
+    center: CubeCoord,
+    radius: i32,
+    side: usize,
+    step: i32,
+    hex: CubeCoord,
+    yielded_center: bool,
+    done: bool,
+}
+
+impl RingIter {
+    fn new(center: CubeCoord, radius: i32) -> Self {
+        if radius < 0 {
+            return Self {
+                center,
+                radius,
+                side: 0,
+                step: 0,
+                hex: center,
+                yielded_center: true,
+                done: true,
+            };
+        }
+
+        let hex = if radius == 0 {
+            center
+        } else {
+            center + CubeCoord::direction(4) * radius
+        };
+
+        Self {
+            center,
+            radius,
+            side: 0,
+            step: 0,
+            hex,
+            yielded_center: false,
+            done: false,
+        }
+    }
+}
+
+impl Iterator for RingIter {
+    type Item = CubeCoord;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+
+        if self.radius == 0 {
+            if self.yielded_center {
+                self.done = true;
+                return None;
+            }
+            self.yielded_center = true;
+            return Some(self.center);
+        }
+
+        if self.side >= 6 {
+            self.done = true;
+            return None;
+        }
+
+        let current = self.hex;
+        self.hex = self.hex.neighbor(self.side);
+        self.step += 1;
+
+        if self.step >= self.radius {
+            self.step = 0;
+            self.side += 1;
+        }
+
+        Some(current)
+    }
+}
+
+/// Iterator over all hexes in spiral order from `center` up to `radius`.
+pub struct SpiralIter {
+    center: CubeCoord,
+    radius: i32,
+    yielded_center: bool,
+    current_ring: i32,
+    ring_iter: Option<RingIter>,
+}
+
+impl SpiralIter {
+    fn new(center: CubeCoord, radius: i32) -> Self {
+        Self {
+            center,
+            radius,
+            yielded_center: false,
+            current_ring: 1,
+            ring_iter: None,
+        }
+    }
+}
+
+impl Iterator for SpiralIter {
+    type Item = CubeCoord;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if !self.yielded_center {
+            self.yielded_center = true;
+            return Some(self.center);
+        }
+
+        if self.radius <= 0 {
+            return None;
+        }
+
+        loop {
+            if self.current_ring > self.radius {
+                return None;
+            }
+
+            if self.ring_iter.is_none() {
+                self.ring_iter = Some(RingIter::new(self.center, self.current_ring));
+            }
+
+            if let Some(iter) = self.ring_iter.as_mut() {
+                if let Some(coord) = iter.next() {
+                    return Some(coord);
+                }
+            }
+
+            self.current_ring += 1;
+            self.ring_iter = None;
+        }
+    }
+}
+
+/// Returns an iterator over all hex coordinates within `radius` steps of `center`
+/// (inclusive of center).
+pub fn coords_in_range_iter(center: CubeCoord, radius: i32) -> CoordsInRangeIter {
+    CoordsInRangeIter::new(center, radius)
 }
 
 /// Returns all hex coordinates within `radius` steps of `center`
 /// (inclusive of center).
 pub fn coords_in_range(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
-    if radius < 0 {
-        return Vec::new();
-    }
-
-    let mut results = Vec::new();
-    for_each_coord_in_radius(center, radius, |coord| {
-        results.push(coord);
-    });
-    results
+    coords_in_range_iter(center, radius).collect()
 }
 
 /// Returns the hexes that form the perimeter ring at exactly `radius` steps
@@ -49,24 +234,12 @@ pub fn coords_in_range(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
 /// - `radius = 0`: returns `[center]`
 /// - `radius = 1`: returns the 6 neighbors of center
 /// - `radius = 2`: returns the 12 hexes forming the outer hexagon 2 steps away
+pub fn ring_iter(center: CubeCoord, radius: i32) -> RingIter {
+    RingIter::new(center, radius)
+}
+
 pub fn ring(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
-    if radius == 0 {
-        return vec![center];
-    }
-
-    if radius < 0 {
-        return Vec::new();
-    }
-
-    let mut results = Vec::with_capacity(6 * radius as usize);
-    let mut hex = center + CubeCoord::direction(4) * radius;
-    for i in 0..6 {
-        for _ in 0..radius {
-            results.push(hex);
-            hex = hex.neighbor(i);
-        }
-    }
-    results
+    ring_iter(center, radius).collect()
 }
 
 /// Returns all hexes in a filled hexagonal area of `radius` rings around
@@ -86,18 +259,12 @@ pub fn ring(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
 ///
 /// # Algorithm Complexity
 /// O(radius²) to generate coordinates and O(radius²) space for the result vector.
-pub fn spiral(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
-    if radius < 0 {
-        return vec![center];
-    }
+pub fn spiral_iter(center: CubeCoord, radius: i32) -> SpiralIter {
+    SpiralIter::new(center, radius)
+}
 
-    let capacity = 1 + 3 * radius * (radius + 1);
-    let mut results = Vec::with_capacity(capacity as usize);
-    results.push(center);
-    for k in 1..=radius {
-        results.extend(ring(center, k));
-    }
-    results
+pub fn spiral(center: CubeCoord, radius: i32) -> Vec<CubeCoord> {
+    spiral_iter(center, radius).collect()
 }
 
 /// Converts a flat storage index to a [`CubeCoord`].
@@ -175,15 +342,6 @@ pub enum WrappingMode {
     Toroidal,
 }
 
-/// Controls behavior at map edges.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub enum EdgePolicy {
-    /// Out-of-bounds coordinates are inaccessible.
-    Clamp,
-    /// Alias policy for explicit hard boundary semantics.
-    Blocked,
-}
-
 /// Reusable mask payload for custom and imported map shapes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShapeMask {
@@ -253,7 +411,6 @@ pub enum HexMapConfig {
         width: i32,
         height: i32,
         wrapping: Option<WrappingMode>,
-        edge_policy: EdgePolicy,
         orientation: Orientation,
     },
     /// Hexagon centered on origin with max cube distance <= radius.
@@ -265,17 +422,13 @@ pub enum HexMapConfig {
     CustomMask {
         mask: ShapeMask,
         wrapping: Option<WrappingMode>,
-        edge_policy: EdgePolicy,
         orientation: Orientation,
     },
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum ShapeKind {
-    Bounded {
-        wrapping: Option<WrappingMode>,
-        edge_policy: EdgePolicy,
-    },
+    Bounded { wrapping: Option<WrappingMode> },
     Radius { radius: i32 },
 }
 
@@ -305,10 +458,7 @@ impl<T> HexMap<T> {
             width: 0,
             height: 0,
             orientation,
-            shape: ShapeKind::Bounded {
-                wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
-            },
+            shape: ShapeKind::Bounded { wrapping: None },
             occupancy: BitMask::new_empty(0),
             active_len: 0,
             data: Vec::new(),
@@ -333,7 +483,6 @@ impl<T> HexMap<T> {
                 width,
                 height,
                 wrapping,
-                edge_policy,
                 orientation,
             } => Self::build_rectangular(
                 0,
@@ -341,7 +490,6 @@ impl<T> HexMap<T> {
                 width,
                 height,
                 wrapping,
-                edge_policy,
                 orientation,
                 &mut init_fn,
             ),
@@ -352,9 +500,8 @@ impl<T> HexMap<T> {
             HexMapConfig::CustomMask {
                 mask,
                 wrapping,
-                edge_policy,
                 orientation,
-            } => Self::build_custom_mask(mask, wrapping, edge_policy, orientation, &mut init_fn),
+            } => Self::build_custom_mask(mask, wrapping, orientation, &mut init_fn),
         }
     }
 
@@ -364,7 +511,6 @@ impl<T> HexMap<T> {
         width: i32,
         height: i32,
         wrapping: Option<WrappingMode>,
-        edge_policy: EdgePolicy,
         orientation: Orientation,
         init_fn: &mut F,
     ) -> Result<Self, HexMapBuildError>
@@ -391,10 +537,7 @@ impl<T> HexMap<T> {
             width,
             height,
             orientation,
-            shape: ShapeKind::Bounded {
-                wrapping,
-                edge_policy,
-            },
+            shape: ShapeKind::Bounded { wrapping },
             occupancy: BitMask::new_filled(capacity),
             active_len: capacity,
             data,
@@ -453,7 +596,6 @@ impl<T> HexMap<T> {
     fn build_custom_mask<F>(
         mask: ShapeMask,
         wrapping: Option<WrappingMode>,
-        edge_policy: EdgePolicy,
         orientation: Orientation,
         mut init_fn: F,
     ) -> Result<Self, HexMapBuildError>
@@ -498,10 +640,7 @@ impl<T> HexMap<T> {
             width: mask.width,
             height: mask.height,
             orientation,
-            shape: ShapeKind::Bounded {
-                wrapping,
-                edge_policy,
-            },
+            shape: ShapeKind::Bounded { wrapping },
             occupancy,
             active_len,
             data,
@@ -520,7 +659,6 @@ impl<T> HexMap<T> {
         &self,
         coord: CubeCoord,
         wrapping: Option<WrappingMode>,
-        edge_policy: EdgePolicy,
     ) -> Option<(i32, i32)> {
         let mut local_q = coord.q - self.origin_q;
         let mut local_r = coord.r - self.origin_r;
@@ -540,11 +678,9 @@ impl<T> HexMap<T> {
                 local_r = Self::wrap_axis(self.height, local_r);
             }
             None => {
-                // No wrapping: check bounds against edge policy
+                // No wrapping: out-of-bounds coordinates are inaccessible.
                 if local_r < 0 || local_r >= self.height || local_q < 0 || local_q >= self.width {
-                    match edge_policy {
-                        EdgePolicy::Clamp | EdgePolicy::Blocked => return None,
-                    }
+                    return None;
                 }
             }
         }
@@ -563,10 +699,7 @@ impl<T> HexMap<T> {
         }
 
         let (local_q, local_r) = match &self.shape {
-            ShapeKind::Bounded {
-                wrapping,
-                edge_policy,
-            } => self.normalize_coord(coord, *wrapping, *edge_policy)?,
+            ShapeKind::Bounded { wrapping } => self.normalize_coord(coord, *wrapping)?,
             ShapeKind::Radius { .. } => {
                 // Radius-shaped maps (Hexagon, Rhombus) don't wrap/clamp, just bounds check
                 let local_q = coord.q - self.origin_q;
@@ -659,14 +792,7 @@ impl<T> HexMap<T> {
     /// Returns the wrapping mode if this is a wrapped rectangular map.
     pub fn wrapping_mode(&self) -> Option<WrappingMode> {
         match self.shape {
-            ShapeKind::Bounded { wrapping, .. } => wrapping,
-            ShapeKind::Radius { .. } => None,
-        }
-    }
-
-    pub fn edge_policy(&self) -> Option<EdgePolicy> {
-        match self.shape {
-            ShapeKind::Bounded { edge_policy, .. } => Some(edge_policy),
+            ShapeKind::Bounded { wrapping } => wrapping,
             ShapeKind::Radius { .. } => None,
         }
     }
@@ -703,7 +829,7 @@ impl<T> HexMap<T> {
         let width = self.width;
         let origin_q = self.origin_q;
         let origin_r = self.origin_r;
-        let occupancy = self.occupancy.clone();
+        let occupancy = &self.occupancy;
 
         self.data.iter().enumerate().filter_map(move |(idx, value)| {
             occupancy.get(idx).then(|| (idx_to_coord(idx, width, origin_q, origin_r), value))
@@ -715,7 +841,7 @@ impl<T> HexMap<T> {
         let width = self.width;
         let origin_q = self.origin_q;
         let origin_r = self.origin_r;
-        let occupancy = self.occupancy.clone();
+        let occupancy = &self.occupancy;
 
         self.data.iter_mut().enumerate().filter_map(move |(idx, value)| {
             occupancy.get(idx).then(|| (idx_to_coord(idx, width, origin_q, origin_r), value))
@@ -724,7 +850,7 @@ impl<T> HexMap<T> {
 
     /// Returns an iterator over mutable references to active tile values.
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        let occupancy = self.occupancy.clone();
+        let occupancy = &self.occupancy;
         self.data
             .iter_mut()
             .enumerate()
@@ -826,6 +952,128 @@ impl<T> HexMap<T> {
 
         reachable
     }
+
+    /// Dijkstra-based reachability with weighted tile entry costs.
+    ///
+    /// `cost_fn` returns the cost to enter a tile:
+    /// - finite `>= 0.0` values are traversable
+    /// - `f32::INFINITY`, `NaN`, or negative values are treated as impassable
+    ///
+    /// Returns all coordinates reachable within `max_cost`, including `start`.
+    /// Results are sorted by ascending total cost from `start`.
+    pub fn reachable_with_cost<F>(
+        &self,
+        start: CubeCoord,
+        max_cost: f32,
+        cost_fn: F,
+    ) -> Vec<CubeCoord>
+    where
+        F: Fn(CubeCoord) -> f32,
+    {
+        if max_cost < 0.0 {
+            return Vec::new();
+        }
+
+        let mut reachable = vec![start];
+
+        let Some(start_idx) = self.storage_index(start) else {
+            return reachable;
+        };
+
+        #[derive(Copy, Clone, Debug)]
+        struct QueueNode {
+            idx: usize,
+            cost: f32,
+        }
+
+        impl Eq for QueueNode {}
+
+        impl PartialEq for QueueNode {
+            fn eq(&self, other: &Self) -> bool {
+                self.idx == other.idx && self.cost == other.cost
+            }
+        }
+
+        impl Ord for QueueNode {
+            fn cmp(&self, other: &Self) -> Ordering {
+                // Reverse ordering for min-heap behavior with BinaryHeap.
+                other.cost.partial_cmp(&self.cost).unwrap_or(Ordering::Equal)
+            }
+        }
+
+        impl PartialOrd for QueueNode {
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        let storage_len = self.storage_len();
+        let mut best_cost = vec![f32::INFINITY; storage_len];
+        let mut heap = BinaryHeap::new();
+
+        best_cost[start_idx] = 0.0;
+        heap.push(QueueNode {
+            idx: start_idx,
+            cost: 0.0,
+        });
+
+        while let Some(QueueNode { idx, cost }) = heap.pop() {
+            if cost > max_cost {
+                break;
+            }
+
+            if cost > best_cost[idx] {
+                continue;
+            }
+
+            let Some(current) = self.coord_for_storage_index(idx) else {
+                continue;
+            };
+
+            for neighbor in self.valid_neighbors(current) {
+                let Some(neighbor_idx) = self.storage_index(neighbor) else {
+                    continue;
+                };
+
+                let step_cost = cost_fn(neighbor);
+                if !step_cost.is_finite() || step_cost < 0.0 {
+                    continue;
+                }
+
+                let new_cost = cost + step_cost;
+                if new_cost > max_cost || new_cost >= best_cost[neighbor_idx] {
+                    continue;
+                }
+
+                best_cost[neighbor_idx] = new_cost;
+                heap.push(QueueNode {
+                    idx: neighbor_idx,
+                    cost: new_cost,
+                });
+            }
+        }
+
+        let mut reachable_with_costs = Vec::new();
+        for idx in 0..storage_len {
+            let cost = best_cost[idx];
+            if cost.is_finite() && cost <= max_cost {
+                if let Some(coord) = self.coord_for_storage_index(idx) {
+                    reachable_with_costs.push((coord, cost));
+                }
+            }
+        }
+
+        reachable_with_costs.sort_by(|(a_coord, a_cost), (b_coord, b_cost)| {
+            a_cost
+                .partial_cmp(b_cost)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| a_coord.cmp(b_coord))
+        });
+
+        reachable.clear();
+        reachable.extend(reachable_with_costs.into_iter().map(|(coord, _)| coord));
+        reachable
+    }
 }
 
 impl<T> Default for HexMap<T> {
@@ -837,8 +1085,8 @@ impl<T> Default for HexMap<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        EdgePolicy, HexMap, HexMapBuildError, HexMapConfig, WrappingMode, coords_in_range, ring,
-        spiral, ShapeMask,
+        HexMap, HexMapBuildError, HexMapConfig, ShapeMask, WrappingMode, coords_in_range,
+        coords_in_range_iter, ring, ring_iter, spiral, spiral_iter,
     };
     use crate::{CubeCoord, Orientation};
 
@@ -847,7 +1095,6 @@ mod tests {
             width,
             height,
             wrapping: None,
-            edge_policy: EdgePolicy::Clamp,
             orientation: Orientation::FlatTop,
         }
     }
@@ -974,6 +1221,16 @@ mod tests {
     }
 
     #[test]
+    fn coords_in_range_iter_matches_vector_variant() {
+        let center = CubeCoord::new(1, -2, 1);
+        for radius in -2..=5 {
+            let via_vec = coords_in_range(center, radius);
+            let via_iter: Vec<_> = coords_in_range_iter(center, radius).collect();
+            assert_eq!(via_iter, via_vec);
+        }
+    }
+
+    #[test]
     fn ring_properties() {
         // Test count and structure for all radii
         let count_center = CubeCoord::new(0, 0, 0);
@@ -1002,6 +1259,16 @@ mod tests {
     }
 
     #[test]
+    fn ring_iter_matches_vector_variant() {
+        let center = CubeCoord::new(2, -1, -1);
+        for radius in -2..=5 {
+            let via_vec = ring(center, radius);
+            let via_iter: Vec<_> = ring_iter(center, radius).collect();
+            assert_eq!(via_iter, via_vec);
+        }
+    }
+
+    #[test]
     fn spiral_properties() {
         let center = CubeCoord::new(0, 0, 0);
         for n in 0..=5_i32 {
@@ -1019,6 +1286,16 @@ mod tests {
             sorted.sort();
             sorted.dedup();
             assert_eq!(sorted.len(), s.len());
+        }
+    }
+
+    #[test]
+    fn spiral_iter_matches_vector_variant() {
+        let center = CubeCoord::new(-3, 1, 2);
+        for radius in -2..=5 {
+            let via_vec = spiral(center, radius);
+            let via_iter: Vec<_> = spiral_iter(center, radius).collect();
+            assert_eq!(via_iter, via_vec);
         }
     }
 
@@ -1059,6 +1336,50 @@ mod tests {
         let origin = CubeCoord::new(0, 0, 0);
         let reachable = map.reachable(origin, 5, |_| false);
         assert_eq!(reachable.len(), 7);
+    }
+
+    #[test]
+    fn reachable_with_cost_uniform_matches_step_reachable() {
+        let map = HexMap::from_config(hexagon_config(3), |_| ());
+        let origin = CubeCoord::new(0, 0, 0);
+
+        let mut by_steps = map.reachable(origin, 2, |_| false);
+        let mut by_cost = map.reachable_with_cost(origin, 2.0, |_| 1.0);
+
+        by_steps.sort();
+        by_cost.sort();
+        assert_eq!(by_cost, by_steps);
+    }
+
+    #[test]
+    fn reachable_with_cost_respects_impassable_and_budget() {
+        let map = HexMap::from_config(hexagon_config(2), |_| ());
+        let origin = CubeCoord::new(0, 0, 0);
+        let expensive = CubeCoord::direction(0);
+        let blocked = CubeCoord::direction(1);
+
+        let reachable = map.reachable_with_cost(origin, 1.5, |coord| {
+            if coord == blocked {
+                f32::INFINITY
+            } else if coord == expensive {
+                2.0
+            } else {
+                1.0
+            }
+        });
+
+        assert!(reachable.contains(&origin));
+        assert!(!reachable.contains(&expensive));
+        assert!(!reachable.contains(&blocked));
+        assert!(reachable.contains(&CubeCoord::direction(2)));
+    }
+
+    #[test]
+    fn reachable_with_cost_negative_budget_is_empty() {
+        let map = HexMap::from_config(hexagon_config(2), |_| ());
+        let origin = CubeCoord::new(0, 0, 0);
+        let reachable = map.reachable_with_cost(origin, -1.0, |_| 1.0);
+        assert!(reachable.is_empty());
     }
 
     #[test]
@@ -1150,7 +1471,6 @@ mod tests {
                     width: case.width,
                     height: case.height,
                     wrapping: Some(WrappingMode::Cylindrical),
-                    edge_policy: EdgePolicy::Clamp,
                     orientation: case.orientation,
                 },
                 |coord| coord.q * 10 + coord.r,
@@ -1170,7 +1490,6 @@ mod tests {
             width: 2,
             height: 2,
             wrapping: None,
-            edge_policy: EdgePolicy::Clamp,
             orientation: Orientation::PointyTop,
         };
         let map = HexMap::from_config(config, |_| ());
@@ -1184,7 +1503,6 @@ mod tests {
                 width: 3,
                 height: 3,
                 wrapping: Some(WrappingMode::Toroidal),
-                edge_policy: EdgePolicy::Clamp,
                 orientation: Orientation::FlatTop,
             },
             |coord| coord.q * 10 + coord.r,
@@ -1210,7 +1528,6 @@ mod tests {
             HexMapConfig::CustomMask {
                 mask,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: Orientation::FlatTop,
             },
             |_| 1,
@@ -1262,7 +1579,6 @@ mod tests {
                     width: case.width,
                     height: case.height,
                     wrapping: Some(WrappingMode::Cylindrical),
-                    edge_policy: EdgePolicy::Clamp,
                     orientation: case.orientation,
                 },
                 |coord| coord.q * 100 + coord.r,
@@ -1289,7 +1605,6 @@ mod tests {
                 width: 4,
                 height: 3,
                 wrapping: Some(WrappingMode::Toroidal),
-                edge_policy: EdgePolicy::Clamp,
                 orientation: Orientation::FlatTop,
             },
             |coord| coord.q * 100 + coord.r,
@@ -1325,14 +1640,13 @@ mod tests {
     }
 
     #[test]
-    fn clamped_edge_policy_rejects_out_of_bounds() {
-        // With Clamp edge policy and no wrapping, OOB coordinates should not be accessible.
+    fn no_wrapping_rejects_out_of_bounds() {
+        // Without wrapping, OOB coordinates should not be accessible.
         let map = HexMap::from_config(
             HexMapConfig::Rectangular {
                 width: 3,
                 height: 3,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: Orientation::FlatTop,
             },
             |_| (),
@@ -1365,7 +1679,6 @@ mod tests {
                         width,
                         height,
                         wrapping: None,
-                        edge_policy: EdgePolicy::Clamp,
                         orientation: Orientation::FlatTop,
                     },
                     |_| (),
@@ -1417,7 +1730,6 @@ mod tests {
             HexMapConfig::CustomMask {
                 mask,
                 wrapping: None,
-                edge_policy: EdgePolicy::Clamp,
                 orientation: Orientation::FlatTop,
             },
             |_| (),
@@ -1488,7 +1800,6 @@ mod tests {
             width: 4,
             height: 3,
             wrapping: None,
-            edge_policy: EdgePolicy::Clamp,
             orientation: Orientation::FlatTop,
         });
 
@@ -1501,7 +1812,6 @@ mod tests {
         check_shape_consistency(HexMapConfig::CustomMask {
             mask,
             wrapping: None,
-            edge_policy: EdgePolicy::Clamp,
             orientation: Orientation::FlatTop,
         });
     }
@@ -1513,7 +1823,6 @@ mod tests {
             width: 5,
             height: 4,
             wrapping: None,
-            edge_policy: EdgePolicy::Clamp,
             orientation: Orientation::FlatTop,
         };
 
