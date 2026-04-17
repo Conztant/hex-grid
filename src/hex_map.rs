@@ -347,10 +347,37 @@ pub struct ShapeMask {
     pub origin_r: i32,
     pub width: i32,
     pub height: i32,
-    pub active: Vec<bool>,
+    /// Bit-packed active cells in row-major order (LSB-first per u64 word).
+    pub active_words: Vec<u64>,
+    /// Number of valid bits in `active_words` (normally width * height).
+    pub active_bits_len: usize,
 }
 
 impl ShapeMask {
+    fn words_for_bits(bits: usize) -> usize {
+        bits.div_ceil(64)
+    }
+
+    fn set_active_bit(words: &mut [u64], bit: usize) {
+        let word = bit / 64;
+        let offset = bit % 64;
+        if let Some(w) = words.get_mut(word) {
+            *w |= 1u64 << offset;
+        }
+    }
+
+    fn get_active_bit(words: &[u64], bit: usize) -> bool {
+        let word = bit / 64;
+        let offset = bit % 64;
+        words
+            .get(word)
+            .is_some_and(|w| (w & (1u64 << offset)) != 0)
+    }
+
+    pub fn is_active_index(&self, idx: usize) -> bool {
+        idx < self.active_bits_len && Self::get_active_bit(&self.active_words, idx)
+    }
+
     /// Builds a shape mask from ASCII rows.
     /// `active_char` marks active cells; all other characters are inactive.
     pub fn from_ascii(
@@ -366,18 +393,24 @@ impl ShapeMask {
             return Err(HexMapBuildError::InvalidShapeMaskDimensions { width, height });
         }
 
-        let mut active = Vec::with_capacity((width * height) as usize);
+        let expected = (width * height) as usize;
+        let mut active_words = vec![0u64; Self::words_for_bits(expected)];
+        let mut active_count = 0usize;
+
         for row in rows {
             let row_width = row.chars().count() as i32;
             if row_width != width {
                 return Err(HexMapBuildError::InvalidShapeMaskData {
-                    expected: (width * height) as usize,
-                    actual: (active.len() + row.chars().count()) as usize,
+                    expected,
+                    actual: active_count + row.chars().count(),
                 });
             }
 
             for ch in row.chars() {
-                active.push(ch == active_char);
+                if ch == active_char {
+                    Self::set_active_bit(&mut active_words, active_count);
+                }
+                active_count += 1;
             }
         }
 
@@ -386,7 +419,8 @@ impl ShapeMask {
             origin_r,
             width,
             height,
-            active,
+            active_words,
+            active_bits_len: expected,
         })
     }
 }
@@ -608,10 +642,18 @@ impl<T> HexMap<T> {
         }
 
         let expected = (mask.width * mask.height) as usize;
-        if mask.active.len() != expected {
+        if mask.active_bits_len != expected {
             return Err(HexMapBuildError::InvalidShapeMaskData {
                 expected,
-                actual: mask.active.len(),
+                actual: mask.active_bits_len,
+            });
+        }
+
+        let expected_words = expected.div_ceil(64);
+        if mask.active_words.len() != expected_words {
+            return Err(HexMapBuildError::InvalidShapeMaskData {
+                expected: expected_words,
+                actual: mask.active_words.len(),
             });
         }
 
@@ -621,7 +663,7 @@ impl<T> HexMap<T> {
         for r in 0..mask.height {
             for q in 0..mask.width {
                 let idx = (r * mask.width + q) as usize;
-                if mask.active[idx] {
+                if mask.is_active_index(idx) {
                     occupancy.set(idx);
                 }
 
@@ -723,6 +765,10 @@ impl<T> HexMap<T> {
 
     pub(crate) fn storage_len(&self) -> usize {
         self.data.len()
+    }
+
+    pub(crate) fn storage_origin(&self) -> (i32, i32) {
+        (self.origin_q, self.origin_r)
     }
 
     pub(crate) fn storage_index(&self, coord: CubeCoord) -> Option<usize> {
@@ -980,7 +1026,7 @@ impl<T> HexMap<T> {
 
         let mut reachable_with_costs: Vec<(CubeCoord, f32)> = distances
             .iter()
-            .map(|(coord, entry)| (*coord, entry.cost))
+            .map(|(coord, entry)| (coord, entry.cost))
             .collect();
 
         reachable_with_costs.sort_by(|(a_coord, a_cost), (b_coord, b_cost)| {

@@ -85,7 +85,7 @@ mod tests {
         
         let distances = dijkstra(&map, start, |_| 1.0, 2.0);
         // Only tiles within distance 2 should be reachable
-        for (_, entry) in &distances {
+        for (_, entry) in distances.iter() {
             assert!(entry.cost <= 2.0);
         }
     }

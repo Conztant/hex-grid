@@ -3,7 +3,7 @@ use std::collections::BinaryHeap;
 use std::ops::Index;
 
 use crate::cube_coord::linedraw_visit;
-use crate::{CubeCoord, HexMap, coords_in_range};
+use crate::{CubeCoord, HexMap, ring_iter};
 
 struct CallbackValidation;
 
@@ -49,34 +49,83 @@ pub struct DistanceEntry {
 }
 
 /// Dense distance results keyed by coordinate through binary search.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct DistanceMap {
-    entries: Vec<(CubeCoord, DistanceEntry)>,
+    origin_q: i32,
+    origin_r: i32,
+    width: i32,
+    height: i32,
+    reachable_count: usize,
+    entries: Vec<Option<DistanceEntry>>,
 }
 
 impl DistanceMap {
-    pub fn new(mut entries: Vec<(CubeCoord, DistanceEntry)>) -> Self {
-        entries.sort_by_key(|(coord, _)| *coord);
-        Self { entries }
+    fn empty() -> Self {
+        Self {
+            origin_q: 0,
+            origin_r: 0,
+            width: 0,
+            height: 0,
+            reachable_count: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn from_dense(
+        origin_q: i32,
+        origin_r: i32,
+        width: i32,
+        height: i32,
+        entries: Vec<Option<DistanceEntry>>,
+        reachable_count: usize,
+    ) -> Self {
+        Self {
+            origin_q,
+            origin_r,
+            width,
+            height,
+            reachable_count,
+            entries,
+        }
+    }
+
+    fn idx_for_coord(&self, coord: CubeCoord) -> Option<usize> {
+        if self.width <= 0 || self.height <= 0 {
+            return None;
+        }
+
+        let local_q = coord.q - self.origin_q;
+        let local_r = coord.r - self.origin_r;
+        if local_q < 0 || local_q >= self.width || local_r < 0 || local_r >= self.height {
+            return None;
+        }
+
+        Some((local_r * self.width + local_q) as usize)
+    }
+
+    fn coord_for_idx(&self, idx: usize) -> CubeCoord {
+        let q = (idx as i32) % self.width;
+        let r = (idx as i32) / self.width;
+        CubeCoord::from_axial(self.origin_q + q, self.origin_r + r)
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.reachable_count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.reachable_count == 0
     }
 
     pub fn get(&self, coord: CubeCoord) -> Option<&DistanceEntry> {
-        self.entries
-            .binary_search_by_key(&coord, |(entry_coord, _)| *entry_coord)
-            .ok()
-            .map(|idx| &self.entries[idx].1)
+        let idx = self.idx_for_coord(coord)?;
+        self.entries.get(idx)?.as_ref()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &(CubeCoord, DistanceEntry)> {
-        self.entries.iter()
+    pub fn iter(&self) -> impl Iterator<Item = (CubeCoord, DistanceEntry)> + '_ {
+        self.entries.iter().enumerate().filter_map(|(idx, entry)| {
+            entry.map(|distance| (self.coord_for_idx(idx), distance))
+        })
     }
 
     /// Reconstructs a start->goal path from predecessor data.
@@ -97,12 +146,9 @@ impl DistanceMap {
     }
 }
 
-impl<'a> IntoIterator for &'a DistanceMap {
-    type Item = &'a (CubeCoord, DistanceEntry);
-    type IntoIter = std::slice::Iter<'a, (CubeCoord, DistanceEntry)>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter()
+impl Default for DistanceMap {
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -182,8 +228,6 @@ impl Path {
 struct SearchNode {
     /// The hex coordinate this node represents.
     coord: CubeCoord,
-    /// Dense storage index for the coordinate.
-    idx: usize,
     /// The actual accumulated movement cost from start.
     cost: f32,
     /// Priority value used by the heap: cost + heuristic.
@@ -274,25 +318,27 @@ where
 {
     let storage_len = map.storage_len();
     let mut open_set = BinaryHeap::new();
-    let mut closed_set = vec![false; storage_len];
+    let mut closed_set = config.use_closed_set.then(|| vec![false; storage_len]);
     let mut best_costs = vec![f32::INFINITY; storage_len];
     let mut predecessors = vec![None; storage_len];
 
     best_costs[start_idx] = 0.0;
     open_set.push(SearchNode {
         coord: start,
-        idx: start_idx,
         cost: 0.0,
         priority: CallbackValidation::heuristic(heuristic_fn(start)),
     });
 
     while let Some(SearchNode {
         coord: current,
-        idx: current_idx,
         cost: current_cost,
         ..
     }) = open_set.pop()
     {
+        let Some(current_idx) = map.storage_index(current) else {
+            continue;
+        };
+
         if current_cost > config.max_cost {
             break;
         }
@@ -311,11 +357,11 @@ where
             }
         }
 
-        if config.use_closed_set {
-            if closed_set[current_idx] {
+        if let Some(closed) = closed_set.as_mut() {
+            if closed[current_idx] {
                 continue;
             }
-            closed_set[current_idx] = true;
+            closed[current_idx] = true;
         }
 
         for neighbor in map.valid_neighbors(current) {
@@ -323,7 +369,10 @@ where
                 continue;
             };
 
-            if config.use_closed_set && closed_set[neighbor_idx] {
+            if closed_set
+                .as_ref()
+                .is_some_and(|closed| closed[neighbor_idx])
+            {
                 continue;
             }
 
@@ -340,7 +389,6 @@ where
             predecessors[neighbor_idx] = Some(current_idx);
             open_set.push(SearchNode {
                 coord: neighbor,
-                idx: neighbor_idx,
                 cost: new_cost,
                 priority: new_cost + CallbackValidation::heuristic(heuristic_fn(neighbor)),
             });
@@ -490,20 +538,25 @@ where
         |_| 0.0,
     );
 
-    let mut entries = Vec::new();
+    let (origin_q, origin_r) = map.storage_origin();
+    let (width, height) = map.dimensions();
+
+    let mut entries = vec![None; map.storage_len()];
+    let mut reachable_count = 0usize;
     for idx in 0..map.storage_len() {
         let dist = outcome.best_costs[idx];
         if dist.is_finite() {
-            let coord = map
-                .coord_for_storage_index(idx)
-                .expect("reachable distance must reference active tile");
             let pred = outcome.predecessors[idx]
                 .and_then(|pred_idx| map.coord_for_storage_index(pred_idx));
-            entries.push((coord, DistanceEntry { cost: dist, predecessor: pred }));
+            entries[idx] = Some(DistanceEntry {
+                cost: dist,
+                predecessor: pred,
+            });
+            reachable_count += 1;
         }
     }
 
-    DistanceMap::new(entries)
+    DistanceMap::from_dense(origin_q, origin_r, width, height, entries, reachable_count)
 }
 
 /// Checks if there is a clear line-of-sight between two coordinates.
@@ -555,12 +608,14 @@ where
     })
 }
 
-/// Returns all tiles visible from origin up to radius using raycast LOS checks.
+/// Returns all tiles visible from origin up to radius using perimeter raycasting.
 ///
-/// A tile is visible if:
-/// 1. It is within the specified radius from origin
-/// 2. It exists in the map
-/// 3. There is a clear line-of-sight from origin to the tile
+/// Rays are cast from the origin to each hex on the perimeter ring at `radius`.
+/// A ray stops when it reaches a blocking tile or exits map bounds.
+///
+/// This is significantly faster than running line-of-sight to every tile in the
+/// area because each traversed segment is visited once per ray rather than once
+/// per target tile.
 pub fn visible_tiles<T, F>(
     map: &HexMap<T>,
     origin: CubeCoord,
@@ -574,10 +629,35 @@ where
         return Vec::new();
     }
 
-    coords_in_range(origin, radius)
-        .into_iter()
-        .filter(|&coord| has_line_of_sight(map, origin, coord, &blocks_vision))
-        .collect()
+    let mut visible = Vec::new();
+    let mut visited = vec![false; map.storage_len()];
+
+    if let Some(origin_idx) = map.storage_index(origin) {
+        visited[origin_idx] = true;
+        visible.push(origin);
+    }
+
+    for target in ring_iter(origin, radius) {
+        linedraw_visit(origin, target, |coord| {
+            let Some(idx) = map.storage_index(coord) else {
+                // Stop this ray once it exits map bounds.
+                return false;
+            };
+
+            if !visited[idx] {
+                visited[idx] = true;
+                visible.push(coord);
+            }
+
+            if coord == origin {
+                return true;
+            }
+
+            !blocks_vision(coord)
+        });
+    }
+
+    visible
 }
 
 /// Smooths a path by removing unnecessary waypoints while maintaining connectivity.
@@ -618,20 +698,62 @@ where
 
     let mut smoothed = vec![path.coords[0]];
     let mut current_idx = 0;
+    let last_idx = path.coords.len() - 1;
+    const SAMPLE_STRIDE: usize = 4;
 
-    while current_idx < path.coords.len() - 1 {
-        // Find the farthest point we can directly reach via line-of-sight
+    while current_idx < last_idx {
+        if has_line_of_sight(
+            map,
+            path.coords[current_idx],
+            path.coords[last_idx],
+            &blocked_fn,
+        ) {
+            smoothed.push(path.coords[last_idx]);
+            break;
+        }
+
+        // Sample far targets first, then refine locally near the best hit.
         let mut furthest = current_idx + 1;
-
-        for test_idx in (current_idx + 2..path.coords.len()).rev() {
+        let mut sampled_idx = last_idx.saturating_sub(SAMPLE_STRIDE);
+        while sampled_idx > current_idx + 1 {
             if has_line_of_sight(
                 map,
                 path.coords[current_idx],
-                path.coords[test_idx],
+                path.coords[sampled_idx],
                 &blocked_fn,
             ) {
-                furthest = test_idx;
+                furthest = sampled_idx;
                 break;
+            }
+
+            sampled_idx = sampled_idx.saturating_sub(SAMPLE_STRIDE);
+        }
+
+        if furthest > current_idx + 1 {
+            let refine_hi = (furthest + SAMPLE_STRIDE - 1).min(last_idx);
+            for test_idx in (furthest + 1..=refine_hi).rev() {
+                if has_line_of_sight(
+                    map,
+                    path.coords[current_idx],
+                    path.coords[test_idx],
+                    &blocked_fn,
+                ) {
+                    furthest = test_idx;
+                    break;
+                }
+            }
+        } else {
+            let refine_hi = (current_idx + SAMPLE_STRIDE).min(last_idx);
+            for test_idx in (current_idx + 2..=refine_hi).rev() {
+                if has_line_of_sight(
+                    map,
+                    path.coords[current_idx],
+                    path.coords[test_idx],
+                    &blocked_fn,
+                ) {
+                    furthest = test_idx;
+                    break;
+                }
             }
         }
 
