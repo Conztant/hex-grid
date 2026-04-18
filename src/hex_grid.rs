@@ -330,6 +330,10 @@ impl BitMask {
 /// Wrapping mode for rectangular hex maps.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum WrappingMode {
+    /// Wraps only the q axis (local horizontal axis).
+    WrapQ,
+    /// Wraps only the r axis (local vertical axis).
+    WrapR,
     /// Cylindrical wrapping on one axis.
     ///
     /// Axis choice depends on map orientation:
@@ -445,6 +449,24 @@ pub enum HexGridConfig {
         wrapping: Option<WrappingMode>,
         orientation: Orientation,
     },
+    /// Offset odd-r horizontal layout (odd rows shifted right).
+    ///
+    /// Uses `columns` and `rows` in odd-r offset space, then maps into axial storage.
+    OddR {
+        columns: i32,
+        rows: i32,
+        wrapping: Option<WrappingMode>,
+        orientation: Orientation,
+    },
+    /// Offset odd-q vertical layout (odd columns shifted down).
+    ///
+    /// Uses `columns` and `rows` in odd-q offset space, then maps into axial storage.
+    OddQ {
+        columns: i32,
+        rows: i32,
+        wrapping: Option<WrappingMode>,
+        orientation: Orientation,
+    },
     /// Hexagon centered on origin with max cube distance <= radius.
     Hexagon {
         radius: i32,
@@ -525,6 +547,18 @@ impl<T> HexGrid<T> {
                 orientation,
                 &mut init_fn,
             ),
+            HexGridConfig::OddR {
+                columns,
+                rows,
+                wrapping,
+                orientation,
+            } => Self::build_odd_r(columns, rows, wrapping, orientation, &mut init_fn),
+            HexGridConfig::OddQ {
+                columns,
+                rows,
+                wrapping,
+                orientation,
+            } => Self::build_odd_q(columns, rows, wrapping, orientation, &mut init_fn),
             HexGridConfig::Hexagon {
                 radius,
                 orientation,
@@ -625,6 +659,124 @@ impl<T> HexGrid<T> {
         })
     }
 
+    fn build_odd_r<F>(
+        columns: i32,
+        rows: i32,
+        wrapping: Option<WrappingMode>,
+        orientation: Orientation,
+        init_fn: &mut F,
+    ) -> Result<Self, HexGridBuildError>
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        if columns <= 0 || rows <= 0 {
+            return Err(HexGridBuildError::InvalidDimensions {
+                width: columns,
+                height: rows,
+            });
+        }
+
+        let row_shift_max = (rows - 1) / 2;
+        let origin_q = -row_shift_max;
+        let origin_r = 0;
+        let width = columns + row_shift_max;
+        let height = rows;
+        let capacity = (width * height) as usize;
+
+        let mut data = Vec::with_capacity(capacity);
+        let mut occupancy = BitMask::new_empty(capacity);
+
+        for local_r in 0..height {
+            let row_shift = (local_r - (local_r & 1)) / 2;
+            for local_q in 0..width {
+                let world_q = origin_q + local_q;
+                let world_r = origin_r + local_r;
+                let idx = (local_r * width + local_q) as usize;
+
+                let offset_col = world_q + row_shift;
+                if offset_col >= 0 && offset_col < columns {
+                    occupancy.set(idx);
+                }
+
+                let coord = CubeCoord::from_axial(world_q, world_r);
+                data.push(init_fn(coord));
+            }
+        }
+
+        let active_len = occupancy.count_ones();
+
+        Ok(Self {
+            origin_q,
+            origin_r,
+            width,
+            height,
+            orientation,
+            shape: ShapeKind::Bounded { wrapping },
+            occupancy,
+            active_len,
+            data,
+        })
+    }
+
+    fn build_odd_q<F>(
+        columns: i32,
+        rows: i32,
+        wrapping: Option<WrappingMode>,
+        orientation: Orientation,
+        init_fn: &mut F,
+    ) -> Result<Self, HexGridBuildError>
+    where
+        F: FnMut(CubeCoord) -> T,
+    {
+        if columns <= 0 || rows <= 0 {
+            return Err(HexGridBuildError::InvalidDimensions {
+                width: columns,
+                height: rows,
+            });
+        }
+
+        let col_shift_max = (columns - 1) / 2;
+        let origin_q = 0;
+        let origin_r = -col_shift_max;
+        let width = columns;
+        let height = rows + col_shift_max;
+        let capacity = (width * height) as usize;
+
+        let mut data = Vec::with_capacity(capacity);
+        let mut occupancy = BitMask::new_empty(capacity);
+
+        for local_r in 0..height {
+            for local_q in 0..width {
+                let world_q = origin_q + local_q;
+                let world_r = origin_r + local_r;
+                let idx = (local_r * width + local_q) as usize;
+
+                let col_shift = (world_q - (world_q & 1)) / 2;
+                let offset_row = world_r + col_shift;
+                if offset_row >= 0 && offset_row < rows {
+                    occupancy.set(idx);
+                }
+
+                let coord = CubeCoord::from_axial(world_q, world_r);
+                data.push(init_fn(coord));
+            }
+        }
+
+        let active_len = occupancy.count_ones();
+
+        Ok(Self {
+            origin_q,
+            origin_r,
+            width,
+            height,
+            orientation,
+            shape: ShapeKind::Bounded { wrapping },
+            occupancy,
+            active_len,
+            data,
+        })
+    }
+
     fn build_custom_mask<F>(
         mask: ShapeMask,
         wrapping: Option<WrappingMode>,
@@ -705,6 +857,12 @@ impl<T> HexGrid<T> {
 
         // Apply wrapping if configured
         match wrapping {
+            Some(WrappingMode::WrapQ) => {
+                local_q = Self::wrap_axis(self.width, local_q);
+            }
+            Some(WrappingMode::WrapR) => {
+                local_r = Self::wrap_axis(self.height, local_r);
+            }
             Some(WrappingMode::Cylindrical) => match self.orientation {
                 Orientation::FlatTop => {
                     local_q = Self::wrap_axis(self.width, local_q);
@@ -844,6 +1002,8 @@ impl<T> HexGrid<T> {
     /// Distance helper that respects configured map wrapping.
     pub fn wrapped_distance(&self, from: CubeCoord, to: CubeCoord) -> i32 {
         match self.wrapping_mode() {
+            Some(WrappingMode::WrapQ) => from.cylindrical_distance(to, self.width, true),
+            Some(WrappingMode::WrapR) => from.cylindrical_distance(to, self.height, false),
             Some(WrappingMode::Cylindrical) => {
                 let span = match self.orientation {
                     Orientation::FlatTop => self.width,
@@ -1648,6 +1808,96 @@ mod tests {
         // Consistency check: get and storage_index should reflect the same
         assert!(map.get(CubeCoord::from_axial(0, 0)).is_some());
         assert!(map.get(CubeCoord::from_axial(3, 0)).is_none());
+    }
+
+    #[test]
+    fn odd_r_shape_matches_offset_coordinates() {
+        let map = HexGrid::from_config(
+            HexGridConfig::OddR {
+                columns: 4,
+                rows: 3,
+                wrapping: None,
+                orientation: Orientation::PointyTop,
+            },
+            |_| (),
+        );
+
+        // 4x3 in odd-r offset space must contain exactly 12 active cells.
+        assert_eq!(map.len(), 12);
+
+        // Row 0: q in [0..=3]
+        assert!(map.contains(CubeCoord::from_axial(0, 0)));
+        assert!(map.contains(CubeCoord::from_axial(3, 0)));
+
+        // Row 1 is shifted right by one half-step: q in [0..=3]
+        assert!(map.contains(CubeCoord::from_axial(0, 1)));
+        assert!(map.contains(CubeCoord::from_axial(3, 1)));
+
+        // Row 2 maps to q in [-1..=2]
+        assert!(map.contains(CubeCoord::from_axial(-1, 2)));
+        assert!(map.contains(CubeCoord::from_axial(2, 2)));
+        assert!(!map.contains(CubeCoord::from_axial(3, 2)));
+    }
+
+    #[test]
+    fn odd_q_shape_matches_offset_coordinates() {
+        let map = HexGrid::from_config(
+            HexGridConfig::OddQ {
+                columns: 3,
+                rows: 4,
+                wrapping: None,
+                orientation: Orientation::FlatTop,
+            },
+            |_| (),
+        );
+
+        // 3x4 in odd-q offset space must contain exactly 12 active cells.
+        assert_eq!(map.len(), 12);
+
+        // Col 0: r in [0..=3]
+        assert!(map.contains(CubeCoord::from_axial(0, 0)));
+        assert!(map.contains(CubeCoord::from_axial(0, 3)));
+
+        // Col 1: odd column shifted down
+        assert!(map.contains(CubeCoord::from_axial(1, 0)));
+        assert!(map.contains(CubeCoord::from_axial(1, 3)));
+
+        // Col 2: even column with one-step upward offset in axial bounds
+        assert!(map.contains(CubeCoord::from_axial(2, -1)));
+        assert!(map.contains(CubeCoord::from_axial(2, 2)));
+        assert!(!map.contains(CubeCoord::from_axial(2, 3)));
+    }
+
+    #[test]
+    fn wrap_q_and_wrap_r_modes_work() {
+        let q_wrapped = HexGrid::from_config(
+            HexGridConfig::Rectangular {
+                width: 4,
+                height: 3,
+                wrapping: Some(WrappingMode::WrapQ),
+                orientation: Orientation::PointyTop,
+            },
+            |coord| coord.q * 100 + coord.r,
+        );
+
+        let r_wrapped = HexGrid::from_config(
+            HexGridConfig::Rectangular {
+                width: 4,
+                height: 3,
+                wrapping: Some(WrappingMode::WrapR),
+                orientation: Orientation::FlatTop,
+            },
+            |coord| coord.q * 100 + coord.r,
+        );
+
+        assert_eq!(
+            q_wrapped.get(CubeCoord::from_axial(0, 1)),
+            q_wrapped.get(CubeCoord::from_axial(4, 1))
+        );
+        assert_eq!(
+            r_wrapped.get(CubeCoord::from_axial(2, 0)),
+            r_wrapped.get(CubeCoord::from_axial(2, 3))
+        );
     }
 
     // === SHAPE OCCUPANCY AND CONTENTS PARITY ===
